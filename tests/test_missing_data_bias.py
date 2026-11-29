@@ -7,11 +7,13 @@ simulations under the standard neutral model.
 Run with: pixi run pytest tests/test_missing_data_bias.py --slow -v
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import msprime
 
-from pg_gpu import HaplotypeMatrix, diversity, divergence
+from pg_gpu import HaplotypeMatrix, diversity, divergence, BiallelicOnlyWarning
 from pg_gpu.diversity import FrequencySpectrum
 
 N_REPS = 50
@@ -150,7 +152,11 @@ def simulation_results():
                     pass
 
             try:
-                fs = FrequencySpectrum(hm, population="pop1")
+                # A dropped reference-absent/multiallelic site is expected
+                # here, not a reason to lose the whole replicate.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", BiallelicOnlyWarning)
+                    fs = FrequencySpectrum(hm, population="pop1")
                 for name, fn in achaz_stats.items():
                     try:
                         val = fn(fs)

@@ -6,12 +6,14 @@ scikit-allel where it coincides (pi). The biallelic control confirms parity on
 biallelic data. Fixtures live in conftest.py (multiallelic_ts / multiallelic_hm).
 """
 
+import warnings
+
 import numpy as np
 import allel
 import pytest
 
 from pg_gpu import HaplotypeMatrix
-from pg_gpu import BiallelicOnlyWarning
+from pg_gpu import BiallelicOnlyWarning, UnpolarizedDataWarning
 from pg_gpu import diversity
 from pg_gpu import sfs
 from pg_gpu.diversity import FrequencySpectrum
@@ -267,8 +269,8 @@ class TestPerAlleleSFS:
 
     def test_freqspec_drops_multiallelic_sites(self, multiallelic_hm):
         # A 3+-allele site is dropped, not approximated, so a FrequencySpectrum
-        # built from data with real multiallelic sites no longer matches the
-        # scalar functions, which still cover every site.
+        # built from data with real multiallelic sites diverges from the
+        # scalar functions, which cover every site.
         _, hm = multiallelic_hm
         with pytest.warns(BiallelicOnlyWarning, match="biallelic"):
             fs = FrequencySpectrum(hm)
@@ -320,6 +322,36 @@ class TestPerAlleleSFS:
             fs = FrequencySpectrum(hm)
         assert fs.n_max == 0
         assert fs.n_segregating == 0
+
+    @pytest.mark.filterwarnings("ignore::pg_gpu._warnings.BiallelicOnlyWarning")
+    def test_freqspec_warns_unpolarized_on_a_reference_absent_drop(self):
+        # Which sites this drops depends on which allele is code 0, so pi,
+        # Watterson, and Tajima's D read it on data with such a site, even
+        # though their weight itself is symmetric.
+        hap = np.array([1, 1, 2, 2, 2, 2], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200)
+        assert hm.polarized is False
+        with pytest.warns(UnpolarizedDataWarning, match="code 0"):
+            FrequencySpectrum(hm)
+
+    def test_freqspec_silent_unpolarized_on_a_reference_present_drop(self):
+        # A true 3+-allele site is dropped the same way regardless of which
+        # present allele is code 0, so it does not trigger the warning.
+        hap = np.array([0, 1, 2, 3, 0, 1], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200)
+        assert hm.polarized is False
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            FrequencySpectrum(hm)
+        assert not any(issubclass(w.category, UnpolarizedDataWarning) for w in caught)
+
+    def test_freqspec_silent_unpolarized_on_a_polarized_reference_absent_drop(self):
+        hap = np.array([1, 1, 2, 2, 2, 2], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200, polarized=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            FrequencySpectrum(hm)
+        assert not any(issubclass(w.category, UnpolarizedDataWarning) for w in caught)
 
 
 class TestJointSFS:

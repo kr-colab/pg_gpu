@@ -90,15 +90,14 @@ Which value to trust on multiallelic data
 The plain functions -- ``diversity.pi``, ``diversity.tajimas_d``, and
 friends -- are the ones to trust. They match ``tskit`` exactly.
 
-``FrequencySpectrum`` keeps only a site where the reference allele is
-present and at most one alternate segregates; see
-:ref:`fs-biallelic-only` for which sites that excludes and why. On the
-sites it keeps, :math:`\pi`, Watterson's theta, and
-``segregating_sites`` exactly match the scalar functions, and so do
+``FrequencySpectrum`` keeps only a site with at most one non-reference
+allele present; see :ref:`fs-biallelic-only` for which sites that
+excludes and why. On the sites it keeps, :math:`\pi`, Watterson's theta,
+and ``segregating_sites`` exactly match the scalar functions, and so do
 ``theta_h``, ``theta_l``, and the eta estimators -- but unlike the
-scalar functions, which cover every site, ``FrequencySpectrum`` no
-longer covers a dropped one, so comparing it against a scalar function
-run on the full, undropped data will disagree whenever such sites are
+scalar functions, which cover every site, ``FrequencySpectrum`` does not
+cover a dropped one, so comparing it against a scalar function run on
+the full, undropped data will disagree whenever such sites are
 present.
 
 PCA and local PCA keep one column per allele
@@ -137,14 +136,14 @@ Patterson's D that does handle multiallelic sites, use
 restriction, at the expense of normalization (it is not bounded in [-1, 1]).
 
 ``FrequencySpectrum``'s restriction is narrower than plain biallelic: a
-site survives only with the reference allele present and at most one
-alternate segregating. A site with the reference absent and two
-alternates present -- most often after subsetting to a population where
-the reference allele happens not to appear -- implies two mutations,
-the same as a true three-or-more-allele site, under the one-mutation-
-per-site assumption its Achaz-style variance framework depends on, so
-both kinds are dropped together into the same ``BiallelicOnlyWarning``
-count.
+site survives only with at most one non-reference allele present. A
+site with two or more non-reference alleles present -- whether or not
+the reference is also present, most often after subsetting to a
+population where the reference allele happens not to appear -- implies
+two or more mutations, the same as a true three-or-more-allele site,
+under the one-mutation-per-site assumption its Achaz-style variance
+framework depends on, so all such sites are dropped together into the
+same ``BiallelicOnlyWarning`` count.
 
 To turn the warning off:
 

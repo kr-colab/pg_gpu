@@ -79,7 +79,10 @@ change places.
      - its spectrum (``sfs``), and ``theta`` with a weight that is not
        symmetric (``theta_h``, ``theta_l``, ``eta1``, ``minus_eta1``) or
        with a function of the caller, which is taken to be one; once for
-       each object
+       each object. Also at construction time, any weight -- including
+       ``pi`` and ``watterson`` -- on data where the filter drops a site
+       with the reference absent: which sites survive then depends on
+       code 0, even though the weight itself does not
    * - ``sfs``
      - ``sfs``, ``sfs_scaled``, ``joint_sfs``, ``joint_sfs_scaled``,
        ``project_joint_sfs``
@@ -96,11 +99,12 @@ One call warns once, whatever the number of windows or chunks. A
 statistic of your own that you pass to ``windowed_analysis`` warns as it
 does when you call it yourself.
 
-Everything else gives the same value either way: ``pi``, ``theta_w``,
-Tajima's D, the folded spectra, FST, dxy, the LD statistics, Garud's H,
-``xpehh``, PCA and the F-statistics. The sign of the raw ``D`` from
-``pairwise_LD_v`` follows the allele codes, as it does for any labelling;
-it does not warn.
+Everything else gives the same value either way: the plain ``pi``,
+``theta_w``, Tajima's D, the folded spectra, FST, dxy, the LD statistics,
+Garud's H, ``xpehh``, PCA and the F-statistics. ``FrequencySpectrum``'s
+own ``pi``/``theta_w``/Tajima's D are the exception above. The sign of
+the raw ``D`` from ``pairwise_LD_v`` follows the allele codes, as it
+does for any labelling; it does not warn.
 
 Multiallelic sites
 ------------------

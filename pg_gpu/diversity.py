@@ -596,10 +596,10 @@ class FrequencySpectrum:
     SFS inspection, projection, and the general Achaz variance framework.
 
     Achaz's framework assumes infinite sites: one mutation per site. A site
-    is kept only if the reference allele is present and at most one
-    alternate allele segregates; a site where the reference is absent with
-    two or more alternates present implies more than one mutation, the same
-    as a true 3+-allele site, so both kinds are dropped together with a
+    is kept only if at most one non-reference allele is present; two or
+    more non-reference alleles, whether or not the reference is also
+    present, implies more than one mutation, the same as a true 3+-allele
+    site, so both kinds are dropped together with a
     ``BiallelicOnlyWarning``.
 
     Parameters
@@ -637,13 +637,20 @@ class FrequencySpectrum:
             ac = ac[complete]
             n_valid = n_valid[complete]
 
-        # A site survives only with the reference present and at most one
-        # alternate segregating; see the class docstring for why.
+        # A site survives only with at most one non-reference allele
+        # present; see the class docstring for why.
         n_alt_present = (ac[:, 1:] > 0).sum(axis=1)
         keep = n_alt_present <= 1
         n_dropped = int(ac.shape[0] - int(keep.sum()))
         if n_dropped:
-            _warn_biallelic_only(n_dropped, context="FrequencySpectrum")
+            _warn_biallelic_only(
+                n_dropped, context="FrequencySpectrum",
+                phrase=f"{n_dropped} site(s) with two or more "
+                "non-reference alleles present dropped")
+            # A reference-absent drop depends on code 0, so even the
+            # symmetric estimators read it on such data.
+            if int((~keep & (ac[:, 0] == 0)).sum()) > 0:
+                _warn_unpolarized(matrix, context="FrequencySpectrum")
         ac = ac[keep]
         n_valid = n_valid[keep]
 
