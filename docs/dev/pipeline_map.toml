@@ -2034,7 +2034,7 @@ parallel = ["genotype_kernels._DD_GENO_SINGLE_KERN", "genotype_kernels._PI2_IIII
 notes = "Streaming input meets an isinstance TypeError that names the type, not a streaming message; raises ValueError on any missing call."
 
 [functions."moments_ld.compute_ld_statistics"]
-# signature: (vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins, use_genotypes, report, haplotype_matrix, genotype_matrix, accessible_bed, pop_assignment, chunk_size, available_memory_bytes, chrom)
+# signature: (vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins, use_genotypes, report, haplotype_matrix, genotype_matrix, accessible_bed, pop_assignment, chunk_size, available_memory_bytes, chrom, region)
 axis_kwargs = ["accessible_bed", "bp_bins"]
 inputs = ["HaplotypeMatrix", "GenotypeMatrix", "other"]
 streaming = "rejects"

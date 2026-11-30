@@ -51,7 +51,7 @@ def compute_ld_statistics(
     report=True, haplotype_matrix=None,
     genotype_matrix=None, accessible_bed=None,
     pop_assignment=None, chunk_size=None, available_memory_bytes=None,
-    chrom=None,
+    chrom=None, region=None,
 ):
     """GPU LD statistics in the moments.LD.Parsing.compute_ld_statistics output format.
 
@@ -105,10 +105,11 @@ def compute_ld_statistics(
     ----------
     vcf_file : str, optional
         Path to VCF file. Not needed if haplotype_matrix/genotype_matrix provided.
-        A VCF with more than one contig raises ``ValueError``: this function
-        has no ``region=`` of its own. Subset the VCF first (e.g. with
-        ``bcftools view -r``), or load a ``HaplotypeMatrix`` with ``region=``
-        yourself and pass it as ``haplotype_matrix=``.
+    region : str, optional
+        Genomic region to load from ``vcf_file``: 'chrom', 'chrom:start', or
+        'chrom:start-end'; see ``HaplotypeMatrix.from_vcf``. A VCF with more
+        than one contig raises ``ValueError`` unless this narrows it to one.
+        No effect with ``haplotype_matrix=``/``genotype_matrix=``.
     rec_map_file : str, optional
         Recombination map (tab-delimited: pos, Map(cM)). Required with r_bins.
     pop_file, pop_assignment : str, dict, numpy.ndarray, list, or False, optional
@@ -166,17 +167,23 @@ def compute_ld_statistics(
     """
     matrix = (genotype_matrix if use_genotypes and genotype_matrix is not None
               else haplotype_matrix)
+    if region is not None and matrix is not None:
+        raise ValueError(
+            "compute_ld_statistics: region selects a contig/range from "
+            "vcf_file; it has no effect with a pre-loaded haplotype_matrix "
+            "or genotype_matrix.")
     with _bed_as_mask(matrix, accessible_bed, chrom):
         return _ld_statistics(
             vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins,
             use_genotypes, report, haplotype_matrix, genotype_matrix,
-            accessible_bed, pop_assignment, chunk_size, available_memory_bytes)
+            accessible_bed, pop_assignment, chunk_size, available_memory_bytes,
+            region)
 
 
 def _ld_statistics(vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins,
                    use_genotypes, report, haplotype_matrix, genotype_matrix,
                    accessible_bed, pop_assignment, chunk_size,
-                   available_memory_bytes):
+                   available_memory_bytes, region):
     """The body of ``compute_ld_statistics``. A matrix input has its mask
     already; ``accessible_bed`` is read here only to load a VCF."""
     if pop_file is not None and pop_assignment is not None:
@@ -214,7 +221,8 @@ def _ld_statistics(vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins,
                 print(f"Loading {vcf_file} (genotypes) ...")
             # from_vcf takes the contig from the VCF, so a multi-contig
             # BED selects the right intervals.
-            gm = GenotypeMatrix.from_vcf(vcf_file, accessible_bed=accessible_bed)
+            gm = GenotypeMatrix.from_vcf(vcf_file, region=region,
+                                        accessible_bed=accessible_bed)
             gm.load_pop_file(pop_file, pops=pops)
             gm.transfer_to_gpu()
         mat = gm
@@ -239,22 +247,8 @@ def _ld_statistics(vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins,
                 print(f"Loading {vcf_file} ...")
             # use_genotypes=False is the user's declaration that the data are
             # phased; load accordingly so the warning does not fire.
-            try:
-                hm = HaplotypeMatrix.from_vcf(vcf_file, phased=True,
-                                             accessible_bed=accessible_bed)
-            except ValueError as e:
-                if "has variants on" not in str(e):
-                    raise
-                # HaplotypeMatrix.from_vcf's own message points to its
-                # region= kwarg, which compute_ld_statistics has no way
-                # to pass through.
-                raise ValueError(
-                    f"{str(e).split(';', 1)[0]}; compute_ld_statistics has "
-                    "no region= of its own to select one. Subset the VCF "
-                    f"first (e.g. `bcftools view -r <contig> {vcf_file} > "
-                    "sub.vcf.gz`), or load a HaplotypeMatrix with region= "
-                    "yourself and pass it as haplotype_matrix=."
-                ) from None
+            hm = HaplotypeMatrix.from_vcf(vcf_file, region=region, phased=True,
+                                         accessible_bed=accessible_bed)
             hm.load_pop_file(pop_file, pops=pops)
             hm.transfer_to_gpu()
         mat = hm
