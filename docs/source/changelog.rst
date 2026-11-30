@@ -508,10 +508,17 @@ selecting one contig or a sample subset meant pre-filtering the VCF with an
 external tool first. It now accepts both, with the same semantics as
 ``HaplotypeMatrix.from_vcf`` (``region`` is samtools-style and needs a
 bgzipped, tabix-indexed VCF; the chromosome bounds come from the region
-when one is given, else from the first and last loaded record). Loading a
-region now also rejects a multi-contig VCF only when no ``region`` was
-given, as ``HaplotypeMatrix.from_vcf`` does; the message now points at
-``region=`` instead of an external subsetting step.
+when one is given, else from the first and last loaded record). Without
+``region=``, a multi-contig VCF raises ``ValueError``, as in
+``HaplotypeMatrix.from_vcf``.
+
+``moments_ld.compute_ld_statistics`` takes ``region=``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``compute_ld_statistics`` passes its new ``region=`` to whichever loader
+it uses for ``vcf_file=``, so a multi-contig VCF no longer needs
+subsetting with an external tool first. No effect with
+``haplotype_matrix=``/``genotype_matrix=``.
 
 Bug fixes
 ~~~~~~~~~
