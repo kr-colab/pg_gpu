@@ -466,7 +466,9 @@ class GenotypeMatrix:
             Genomic region to load: 'chrom', 'chrom:start', or
             'chrom:start-end'; see ``HaplotypeMatrix.from_vcf``.
         samples : list of str, optional
-            Subset of samples to load. If None, loads all samples.
+            Subset of samples to load. If None, loads all samples. Kept in
+            VCF header order, not the order of this list; a name absent
+            from the header only warns (from scikit-allel) and is dropped.
         include_invariant : bool
             If True, the VCF has a record for each called base. The record
             positions become the accessible mask; see
