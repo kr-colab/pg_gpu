@@ -858,6 +858,8 @@ class HaplotypeMatrix:
             Genomic region to load: 'chrom' for a whole chromosome,
             'chrom:start' from a position to the chromosome end, or
             'chrom:start-end'. Both ends are inclusive, as in samtools.
+            A store with variants on more than one contig raises
+            ``ValueError`` unless this narrows it to one.
         accessible_bed : str, optional
             Path to a BED file defining accessible/callable regions.
         pop_assignment : str, numpy.ndarray, list, dict, or False, optional
@@ -950,6 +952,13 @@ class HaplotypeMatrix:
         Returns
         -------
         HaplotypeMatrix or StreamingHaplotypeMatrix
+
+        Raises
+        ------
+        ValueError
+            If the store has variants on more than one contig and
+            ``region`` does not narrow it to one, or if ``region`` names a
+            contig that the store does not have.
         """
         if streaming not in ("auto", "always", "never"):
             raise ValueError(
@@ -1018,6 +1027,8 @@ class HaplotypeMatrix:
         from ._gpu_genotype_prep import build_haplotype_matrix
 
         data = read_genotypes(path, region)
+        # Each reader raises for variants on several contigs.
+        chrom = data['contigs'][0] if data['contigs'] else None
         gt = data['gt']
         positions = data['positions']
         sample_names = data['samples']
@@ -1084,8 +1095,6 @@ class HaplotypeMatrix:
                 context=f"from_zarr(ancestral={ancestral!r})")
 
         if accessible_bed is not None:
-            chrom = _data_contig(data['contigs'], f"zarr store {path}",
-                                 "load one contig with region=")
             hm.set_accessible_mask(accessible_bed, chrom=chrom)
 
         from .zarr_io import normalize_pop_input

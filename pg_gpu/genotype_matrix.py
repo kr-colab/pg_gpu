@@ -617,6 +617,13 @@ class GenotypeMatrix:
         Returns
         -------
         GenotypeMatrix or StreamingGenotypeMatrix
+
+        Raises
+        ------
+        ValueError
+            If the store has variants on more than one contig and
+            ``region`` does not narrow it to one, or if ``region`` names a
+            contig that the store does not have.
         """
         if streaming not in ("auto", "always", "never"):
             raise ValueError(
@@ -677,6 +684,8 @@ class GenotypeMatrix:
         from ._gpu_genotype_prep import build_genotype_matrix
 
         data = read_genotypes(path, region)
+        # Each reader raises for variants on several contigs.
+        chrom = data['contigs'][0] if data['contigs'] else None
         gt = data['gt']  # (n_variants, n_samples, ploidy)
         positions = data['positions']
         samples = data['samples']
@@ -705,10 +714,6 @@ class GenotypeMatrix:
                 variant_indices=data.get('variant_indices'),
                 region=region,
             )
-        chrom = None
-        if accessible_bed is not None:
-            chrom = _data_contig(data['contigs'], f"zarr store {path}",
-                                 "load one contig with region=")
         if include_invariant:
             gm.set_accessible_mask(_called_sites_mask(
                 positions, start, stop, accessible_bed, chrom))

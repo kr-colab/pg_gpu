@@ -1136,6 +1136,17 @@ Bug fixes
   request also no longer runs the allele-cap check at all, so it no
   longer wrongly warns that a site was excluded or undercounts
   ``n_variants`` for a site nothing in the request actually dropped.
+* ``HaplotypeMatrix.from_zarr`` and ``GenotypeMatrix.from_zarr`` checked
+  a flat scikit-allel store for more than one contig only when
+  ``accessible_bed`` was given. Without a BED, they loaded every contig
+  on one position axis. They now raise ``ValueError`` without
+  ``region=`` on every layout, before any work on the genotype calls.
+* On a flat scikit-allel store, ``region=`` selected variants by
+  position only, so ``region='2:1-1000'`` also loaded contig 1's
+  variants at those positions. A region that names a contig now selects
+  by the store's CHROM column too, and raises ``ValueError`` for a
+  contig that the column does not have. A bare ``'start-end'`` span
+  still selects by position only.
 
 New warnings
 ~~~~~~~~~~~~
