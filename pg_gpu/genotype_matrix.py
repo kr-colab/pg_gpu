@@ -487,7 +487,8 @@ class GenotypeMatrix:
         Raises
         ------
         ValueError
-            If ``path`` has variants on more than one contig.
+            If ``path`` has variants on more than one contig and ``region``
+            does not narrow it to one.
         """
         import allel
         from .haplotype_matrix import (
