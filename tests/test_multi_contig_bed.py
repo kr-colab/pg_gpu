@@ -218,17 +218,39 @@ def test_from_vcf_without_region_raises_for_several_contigs(two_contig_vcf):
 
 
 def test_genotype_from_vcf_without_bed_raises_for_several_contigs(two_contig_vcf):
-    # GenotypeMatrix.from_vcf has no region=, so this is its only guard
-    # against a multi-contig VCF.
+    # No accessible_bed and no region=: this used to load silently,
+    # concatenating both contigs' positions into one coordinate axis.
     vcf, _ = two_contig_vcf
     with pytest.raises(ValueError, match="variants on 2 contigs"):
         GenotypeMatrix.from_vcf(vcf)
 
 
-def test_from_vcf_region_selects_one_contig(two_contig_vcf):
+@pytest.mark.parametrize("cls", [HaplotypeMatrix, GenotypeMatrix])
+def test_from_vcf_region_selects_one_contig(two_contig_vcf, cls):
     vcf, bed = two_contig_vcf
-    hm = HaplotypeMatrix.from_vcf(vcf, region="2", accessible_bed=bed)
+    hm = cls.from_vcf(vcf, region="2", accessible_bed=bed)
     assert hm.positions.tolist() == [600]
+
+
+@pytest.mark.parametrize("use_genotypes", [True, False], ids=["genotype", "haplotype"])
+def test_compute_ld_statistics_region_selects_one_contig(two_contig_vcf, tmp_path,
+                                                         use_genotypes):
+    # region= threads through to whichever loader compute_ld_statistics uses,
+    # so a multi-contig VCF no longer needs subsetting with an external tool.
+    vcf, _ = two_contig_vcf
+    pop = tmp_path / "pops.tsv"
+    pop.write_text("sample\tpop\n" + "".join(f"s{i}\tpop0\n" for i in range(1, 5)))
+    res = compute_ld_statistics(vcf_file=vcf, pop_file=str(pop), pops=["pop0"],
+                                bp_bins=[0, 1000], use_genotypes=use_genotypes,
+                                region="2", report=False)
+    assert set(res) == {"bins", "sums", "stats", "pops"}
+
+
+def test_compute_ld_statistics_region_rejects_matrix_input():
+    hm = simulate_hm(n_samples=10, seq_length=1000, seed=1)
+    with pytest.raises(ValueError, match="no effect with a pre-loaded"):
+        compute_ld_statistics(haplotype_matrix=hm, region="1", use_genotypes=False,
+                              pops=["pop0", "pop1"], bp_bins=[0, 1000], report=False)
 
 
 def test_flat_allel_store_with_several_contigs_raises(tmp_path, beds):

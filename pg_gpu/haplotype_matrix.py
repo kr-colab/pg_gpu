@@ -693,7 +693,9 @@ class HaplotypeMatrix:
             bgzipped and tabix-indexed. A VCF with more than one contig
             raises ``ValueError`` unless this narrows it to one.
         samples : list of str, optional
-            Subset of samples to load. If None, loads all samples.
+            Subset of samples to load. If None, loads all samples. Kept in
+            VCF header order, not the order of this list; a name absent
+            from the header only warns (from scikit-allel) and is dropped.
         include_invariant : bool
             If True, the VCF has a record for each called base, invariant
             sites included. The positions of the records become the

@@ -150,10 +150,10 @@ returns = "GenotypeMatrix"
 span = "Same rule as HaplotypeMatrix.__init__, in its own code."
 
 [inputs."GenotypeMatrix.from_vcf"]
-params = ["path", "include_invariant", "accessible_bed", "fields"]
+params = ["path", "region", "samples", "include_invariant", "accessible_bed", "fields"]
 returns = "GenotypeMatrix"
-span = "include_invariant=True sets the mask to the record positions, multiallelic records it drops included (accessible._called_sites_mask; with accessible_bed, only those in the BED). The bounds span every loaded record, multiallelic ones it drops included. accessible_bed sets the mask on the VCF's contig."
-notes = "No region and no samples parameter, unlike HaplotypeMatrix.from_vcf. A VCF with several contigs raises ValueError (accessible._data_contig), checked before the biallelic filtering and dosage conversion; since there is no region= here, the remedy is to subset the VCF first (e.g. bcftools view -r)."
+span = "include_invariant=True sets the mask to the record positions, multiallelic records it drops included (accessible._called_sites_mask; with accessible_bed, only those in the BED). The bounds span every loaded record, multiallelic ones it drops included, else from the region when one is given. accessible_bed sets the mask on the region's contig, else the VCF's."
+notes = "region and samples match HaplotypeMatrix.from_vcf. Without region, a VCF with several contigs raises ValueError (accessible._data_contig), checked before the biallelic filtering and dosage conversion."
 
 [inputs."GenotypeMatrix.from_zarr"]
 params = ["path", "region", "accessible_bed", "include_invariant", "pop_assignment", "streaming", "chunk_bp", "prefetch", "backend", "fields"]
@@ -2034,7 +2034,7 @@ parallel = ["genotype_kernels._DD_GENO_SINGLE_KERN", "genotype_kernels._PI2_IIII
 notes = "Streaming input meets an isinstance TypeError that names the type, not a streaming message; raises ValueError on any missing call."
 
 [functions."moments_ld.compute_ld_statistics"]
-# signature: (vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins, use_genotypes, report, haplotype_matrix, genotype_matrix, accessible_bed, pop_assignment, chunk_size, available_memory_bytes, chrom)
+# signature: (vcf_file, rec_map_file, pop_file, pops, r_bins, bp_bins, use_genotypes, report, haplotype_matrix, genotype_matrix, accessible_bed, pop_assignment, chunk_size, available_memory_bytes, chrom, region)
 axis_kwargs = ["accessible_bed", "bp_bins"]
 inputs = ["HaplotypeMatrix", "GenotypeMatrix", "other"]
 streaming = "rejects"
