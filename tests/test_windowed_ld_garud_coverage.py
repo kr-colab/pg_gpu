@@ -305,21 +305,34 @@ def test_garud_only_request_does_not_warn_or_undercount_over_cap_site():
     assert r["n_variants"] == [n_var]
 
 
-def test_garud_chunked_delegation_matches_unchunked(hm_twopop, monkeypatch):
+def test_garud_chunked_delegation_matches_unchunked(monkeypatch):
     # Chunked delegates Garud to windowed_statistics_fused via _sites=sites;
-    # confirm the fix reaches that path too.
+    # confirm the fix reaches that path too. Missing calls in p2 only (p1
+    # clean) give sites.keep a real value, so this exercises the
+    # window-recompute branch that sites.keep is None would skip. Checked
+    # against the scalar reference, not just chunked-vs-unchunked: both
+    # delegate through the same code, so a shared bug would still agree.
     from pg_gpu import _memutil
     monkeypatch.setattr(_memutil, "estimate_fused_chunk_size", lambda n_hap: 1000)
-    bins = np.array([0, 50_000])
+    rng = np.random.default_rng(7)
+    n_hap, n_var = 40, 2000
+    hap = rng.integers(0, 2, (n_hap, n_var)).astype(np.int8)
+    p1, p2 = list(range(20)), list(range(20, 40))
+    missing = rng.random((20, n_var)) < 0.4
+    hap[20:40][missing] = -1
+    hm = HaplotypeMatrix(hap, np.arange(n_var, dtype=np.int64) * 10)
+    bins = np.array([0, n_var * 10])
+
+    ref = selection.garud_h(population_rows(hm, p1), missing_data="exclude")
     unchunked = windowed_statistics_fused(
-        hm_twopop, bp_bins=bins, statistics=("garud_h1", "fst"),
-        population=hm_twopop.sample_sets["p1"], pop1=hm_twopop.sample_sets["p1"],
-        pop2=hm_twopop.sample_sets["p2"], missing_data="exclude")
+        hm, bp_bins=bins, statistics=("garud_h1", "fst"),
+        population=p1, pop1=p1, pop2=p2, missing_data="exclude")
     chunked = windowed_statistics_fused_chunked(
-        hm_twopop, bp_bins=bins, statistics=("garud_h1", "fst"),
-        population=hm_twopop.sample_sets["p1"], pop1=hm_twopop.sample_sets["p1"],
-        pop2=hm_twopop.sample_sets["p2"], missing_data="exclude")
-    np.testing.assert_allclose(unchunked["garud_h1"], chunked["garud_h1"],
+        hm, bp_bins=bins, statistics=("garud_h1", "fst"),
+        population=p1, pop1=p1, pop2=p2, missing_data="exclude")
+    np.testing.assert_allclose(unchunked["garud_h1"], [float(ref[0])],
+                               rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(chunked["garud_h1"], [float(ref[0])],
                                rtol=1e-9, atol=1e-12)
 
 

@@ -110,11 +110,10 @@ _FUSED_STATS = (_FUSED_SINGLE_STATS | _TWO_POP_STATS
 
 # Fused statistics that the per-window fallback serves under 'exclude' when a
 # request holds nothing else. The fused engine gives the same values. Garud's
-# H no longer needs the filtered copy or the allele cap that originally put
-# it here -- see _FusedSites.__init__ -- but removing a name from this list
-# is its own routing decision, not a side effect of fixing what the name
-# needed one for, so it stays listed. Do not add a name here when the
-# fallback learns to compute it.
+# H stays listed even though it needs neither the filtered copy nor the
+# allele cap (see _FusedSites.__init__): removing a name from this list is
+# its own routing decision, not a side effect of what the name needed one
+# for. Do not add a name here when the fallback learns to compute it.
 _EXCLUDE_FALLBACK_FIRST = (frozenset({'pi', 'theta_w', 'tajimas_d',
                                       'segregating_sites', 'het_expected'})
                            | frozenset(_FUSED_GARUD_STATS) | _TWO_POP_STATS)
@@ -2625,7 +2624,9 @@ class _FusedSites:
     reads: both populations when a two-population statistic is requested, so
     single-population statistics in the same request see only sites complete
     in both (direct engine calls only; ``windowed_analysis`` never mixes
-    them); else the single population; else every row. A site's
+    them); else the single population; else every row. Garud's H is an
+    exception even in a mixed request: it judges completeness over its own
+    rows alone, not the rest of the request's. A site's
     completeness does not depend on the window, so one filter equals
     dropping each window's incomplete sites. A Garud-only request stays
     under 'exclude': ``garud_h_windows`` skips incomplete columns itself.
@@ -2755,8 +2756,8 @@ class _FusedSites:
     def matrix(self):
         """``rows`` restricted to the kept sites. The first use copies the
         kept sites, so only statistics that need them as one matrix (nSL,
-        Garud's H next to other statistics, the per-window LD and distance
-        blocks) read it."""
+        the per-window LD and distance blocks) read it; Garud's H never
+        does."""
         if self._matrix is None:
             self._matrix = (self.rows if self.keep is None
                             else self.rows._keep_sites(self.keep))
