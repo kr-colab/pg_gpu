@@ -5,6 +5,7 @@ the streaming windowed path, the VCF loaders), or raises when it cannot know
 it and the BED has more than one contig. A BED that names the contig
 differently ('chr1' for '1') is matched by name with a ContigNameWarning.
 """
+import cupy as cp
 import numpy as np
 import pytest
 
@@ -284,17 +285,72 @@ def test_contig_name_warning_points_at_caller(vcz_store, chr_beds):
                    if issubclass(w.category, ContigNameWarning))
 
 
-@pytest.mark.parametrize("region, want", [
-    ("1-5", ["1"]),        # positions only: contig 1's variants
-    ("2:1-5", ["1"]),      # the flat filter reads positions, so still contig 1
-    (None, ["1", "2"]),
-])
-def test_flat_allel_contigs_follow_the_variants_read(region, want):
+def _flat_two_contig_group():
     import zarr
-    from pg_gpu.zarr_io import read_genotypes_allel
     store = zarr.group()
     store["variants/POS"] = np.array([1, 2, 3, 4, 5, 1000, 1001, 1002, 1003, 1004])
     store["variants/CHROM"] = np.array(["1"] * 5 + ["2"] * 5)
     store["calldata/GT"] = np.zeros((10, 2, 2), dtype=np.int8)
     store["samples"] = np.array(["s1", "s2"])
+    return store
+
+
+@pytest.mark.parametrize("region, want", [
+    ("1-5", ["1"]),            # a bare span selects by position only
+    ("2:1000-1004", ["2"]),
+])
+def test_flat_allel_contigs_follow_the_variants_read(region, want):
+    from pg_gpu.zarr_io import read_genotypes_allel
+    store = _flat_two_contig_group()
     assert read_genotypes_allel(store, region=region)["contigs"] == want
+
+
+@pytest.mark.parametrize("region, match", [
+    ("2:1-5", "No variants in region"),    # contig 1 has these positions
+    ("3", "Contig '3' not found"),
+    (None, "variants on 2 contigs"),
+    ("1-1002", "variants on 2 contigs"),   # a bare span that crosses contigs
+])
+def test_flat_allel_region_names_a_contig(region, match):
+    from pg_gpu.zarr_io import read_genotypes_allel
+    with pytest.raises(ValueError, match=match):
+        read_genotypes_allel(_flat_two_contig_group(), region=region)
+
+
+@pytest.fixture
+def flat_two_contig_store(tmp_path):
+    """A flat scikit-allel store whose two contigs share positions, so a
+    filter by position alone cannot tell them apart."""
+    import zarr
+    path = str(tmp_path / "flat_two.allel.zarr")
+    g = zarr.open_group(path, mode="w")
+    g.create_array("variants/POS", data=np.array([100, 200, 100, 300]))
+    g.create_array("variants/CHROM", data=np.array(["1", "1", "2", "2"]))
+    g.create_array("calldata/GT", data=np.array([
+        [[0, 1], [0, 0], [1, 1]],
+        [[0, 0], [0, 1], [0, 1]],
+        [[1, 1], [0, 1], [0, 0]],
+        [[0, 1], [1, 1], [0, 1]],
+    ], dtype=np.int8))
+    g.create_array("samples", data=np.array(["s1", "s2", "s3"]))
+    return path
+
+
+@pytest.mark.parametrize("cls", [HaplotypeMatrix, GenotypeMatrix])
+def test_flat_allel_store_without_region_raises_for_several_contigs(
+        flat_two_contig_store, cls):
+    # No accessible_bed: the check must not depend on a mask being set.
+    with pytest.raises(ValueError, match="variants on 2 contigs"):
+        cls.from_zarr(flat_two_contig_store)
+
+
+@pytest.mark.parametrize("cls", [HaplotypeMatrix, GenotypeMatrix])
+@pytest.mark.parametrize("region, want", [
+    ("2", [100, 300]),
+    ("2:50-150", [100]),
+    ("1:100-200", [100, 200]),
+])
+def test_flat_allel_store_region_selects_one_contig(flat_two_contig_store,
+                                                    cls, region, want):
+    m = cls.from_zarr(flat_two_contig_store, region=region)
+    assert cp.asnumpy(m.positions).tolist() == want

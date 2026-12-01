@@ -354,7 +354,7 @@ def _pull_qc_fields(group, fields, variant_indices, *, var_key, call_key,
     return out
 
 
-def read_genotypes_allel(store, region=None):
+def read_genotypes_allel(store, region=None, source="zarr store"):
     """Read genotype data from a scikit-allel format zarr store.
 
     Parameters
@@ -363,42 +363,63 @@ def read_genotypes_allel(store, region=None):
         Opened scikit-allel zarr store.
     region : str, optional
         Genomic region string; see ``parse_region`` for the accepted
-        forms.
+        forms. A region that names a contig selects by CHROM as well as
+        by position, and raises ``ValueError`` when the store has a CHROM
+        column without that contig.
+    source : str
+        Names the store in the error for variants on several contigs.
 
     Returns
     -------
     dict
         Keys: 'gt' (n_var, n_samples, ploidy), 'positions', 'samples',
-        and 'variant_indices' -- the int index array used to slice the
+        'contigs' (the one contig of the variants read, or empty when
+        the store names none), and 'variant_indices' -- the int index array used to slice the
         store when ``region`` is given (``None`` for a whole-store
         read). Auxiliary callers (e.g. QC field readers) reuse the same
         indices to stay aligned with the genotype matrix.
     """
+    from .accessible import _data_contig
     positions = np.asarray(store['variants/POS'])
-    gt = np.asarray(store['calldata/GT'])
     samples = list(np.array(store['samples'])) if 'samples' in store else None
+    chrom_col = (np.asarray(store['variants/CHROM']).astype(str, copy=False)
+                 if 'variants/CHROM' in store else None)
+    chrom, start, stop = parse_region(region)
     variant_indices = None
 
     if region is not None:
-        _, start, stop = parse_region(region)
         mask = _region_mask(positions, start, stop)
+        # Positions repeat across contigs, so a named contig must also
+        # select by CHROM; a bare 'start-end' span has no contig to match.
+        if chrom is not None and chrom_col is not None:
+            on_chrom = chrom_col == chrom
+            if not on_chrom.any():
+                raise ValueError(f"Contig {chrom!r} not found. "
+                                 f"Available: {_distinct_contigs(chrom_col)}")
+            mask &= on_chrom
         variant_indices = np.where(mask)[0]
-        positions = positions[mask]
-        gt = gt[mask]
-        if len(positions) == 0:
+        if len(variant_indices) == 0:
             raise ValueError(f"No variants in region {region}")
-
-    # The contigs of the variants read come from their CHROM values: the
-    # region filter above reads positions only, so a region's contig name
-    # need not match them. Without a CHROM column, the region names it.
-    if 'variants/CHROM' in store:
-        chrom_col = np.asarray(store['variants/CHROM'])
-        if variant_indices is not None:
+        positions = positions[variant_indices]
+        if chrom_col is not None:
             chrom_col = chrom_col[variant_indices]
+
+    # chrom_start/chrom_end are scalars, so a matrix holds one contig. The
+    # contig comes from the CHROM values of the variants selected, else
+    # from the region; data on several raise before the genotype read.
+    if chrom_col is not None:
         contigs = _distinct_contigs(chrom_col)
     else:
-        chrom = parse_region(region)[0]
         contigs = [] if chrom is None else [chrom]
+    _data_contig(contigs, source, "load one contig with region=")
+
+    # Read only the span of the selected variants, not the whole store.
+    gt_arr = store['calldata/GT']
+    if variant_indices is None:
+        gt = np.asarray(gt_arr)
+    else:
+        lo, hi = int(variant_indices[0]), int(variant_indices[-1]) + 1
+        gt = np.asarray(gt_arr[lo:hi])[variant_indices - lo]
     return {'gt': gt, 'positions': positions, 'samples': samples,
             'variant_indices': variant_indices, 'contigs': contigs}
 
@@ -886,7 +907,7 @@ def read_genotypes(path, region=None):
     elif layout == 'scikit-allel-grouped':
         return read_genotypes_allel_grouped(store, region)
     else:
-        return read_genotypes_allel(store, region)
+        return read_genotypes_allel(store, region, source=f"zarr store {path}")
 
 
 def vcf_to_zarr(vcf_paths, zarr_path, worker_processes=None,
