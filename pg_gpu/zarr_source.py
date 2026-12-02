@@ -143,9 +143,9 @@ class ZarrGenotypeSource:
         self.site_pos = all_pos[mask]
 
         cg = self._store["call_genotype"]
-        # The ploidy comes from the store metadata alone (no genotype read).
-        # Haploid calls padded to a ploidy-2 axis are flagged by the eager
-        # loader instead.
+        # The ploidy comes from the store metadata alone (no genotype read);
+        # a haploid call padded to a ploidy-2 axis is a per-chunk check, in
+        # _raise_if_ploidy_pad.
         from ._warnings import _require_supported_ploidy
         self.ploidy = int(cg.shape[2])
         _require_supported_ploidy(self.ploidy, f"zarr store '{self.path}'")
@@ -168,6 +168,35 @@ class ZarrGenotypeSource:
         # variants, and a drop must not move the bounds of the source.
         self._mappable = ((int(self.site_pos[0]), int(self.site_pos[-1]))
                           if self.num_variants else (0, 0))
+
+    def _raise_if_ploidy_pad(self, block, dip_indices=None):
+        """Raise if ``block`` holds bio2zarr's ploidy-pad sentinel (-2): a
+        call padded out to this store's ploidy axis because the sample's
+        own ploidy there is shorter. One ``min()`` covers the common case
+        where nothing is wrong; only a hit pays for finding which
+        sample(s) -- named from this one chunk only, since streaming reads
+        one chunk at a time and a later one could hold more.
+        """
+        if self.ploidy != 2 or int(block.min()) > -2:
+            return
+        mask = (block == -2).any(axis=(0, 2))
+        mask = mask.get() if hasattr(mask, 'get') else mask
+        dips = np.where(mask)[0]
+        if dip_indices is not None:
+            dips = np.asarray(dip_indices)[dips]
+        names = (list(np.array(self._store["sample_id"]))
+                 if "sample_id" in self._store
+                 else [f"diploid index {i}" for i in range(self.num_diploids)])
+        from ._warnings import ISSUE_URL, _format_sample_list
+        listed = _format_sample_list(names, dips)
+        raise ValueError(
+            f"zarr store '{self.path}' contains a mixed-ploidy pad value "
+            f"(-2) for sample(s) {listed} (at least -- a later chunk "
+            f"could hold more). pg_gpu loads these as diploid, so each "
+            f"haploid call becomes a half-missing diploid -- doubling the "
+            f"haplotype count and biasing every statistic. Haploid calls "
+            f"load only from a store with a ploidy axis of 1 (see "
+            f"{ISSUE_URL}).")
 
     def set_ancestral(self, tag, lowercase_known=True, already_polarized=False):
         """Polarize the source by the INFO tag ``tag``.
@@ -257,6 +286,7 @@ class ZarrGenotypeSource:
         gt = np.asarray(self._store["call_genotype"][zlo:zhi])
         if rows is not None:
             gt = gt[rows]
+        self._raise_if_ploidy_pad(gt)
         pos = self.site_pos[lo:hi].copy()
         return gt, pos
 
@@ -282,6 +312,7 @@ class ZarrGenotypeSource:
         gt = cg[zlo:zhi]
         if rows is not None:
             gt = gt[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(gt)
         pos = self.site_pos[lo:hi].copy()
         return gt, pos
 
@@ -364,6 +395,11 @@ class ZarrGenotypeSource:
         block_gpu = (slabs[0] if len(slabs) == 1
                      else cp.concatenate(slabs, axis=1))
         del slabs
+        # block_gpu's diploid axis is each run's full [rlo, rhi) span, in
+        # run order -- not unique_dips, which can skip diploids a run read
+        # but nothing requested.
+        self._raise_if_ploidy_pad(block_gpu, dip_indices=np.concatenate(
+            [np.arange(int(rlo), int(rhi)) for rlo, rhi in zip(run_lo, run_hi)]))
         if rows is not None:
             block_gpu = block_gpu[cp.asarray(rows)]
 
@@ -427,6 +463,7 @@ class ZarrGenotypeSource:
         block_host = np.asarray(
             self._store["call_genotype"].oindex[zlo:zhi, unique_dips, :]
         )
+        self._raise_if_ploidy_pad(block_host, dip_indices=unique_dips)
         # Ploidy gather on the GPU: at biobank-scale sample subsets
         # (~10 k samples in ``inv`` over hundreds of thousands of
         # variants) the equivalent ``block[:, inv, copy_idx]`` host
