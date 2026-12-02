@@ -57,6 +57,7 @@ def small_blocks(request, monkeypatch):
     monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
                         lambda n, memory_fraction=0.35: request.param)
     monkeypatch.setattr("pg_gpu.haplotype_matrix._ROW_BLOCK_BYTES", 2 ** 20)
+    return request.param
 
 
 @pytest.mark.parametrize("stats, kw", [
@@ -64,7 +65,8 @@ def small_blocks(request, monkeypatch):
     (('pi', 'mu_sfs', 'daf_hist', 'het_expected'), {}),
     (('pi',), {'population': 'a'}),
     (('dxy', 'fst', 'da'), {'pop1': 'a', 'pop2': 'b'}),
-], ids=["single", "per-site", "one-pop", "two-pop"])
+    (('pi', 'mean_nsl'), {}),
+], ids=["single", "per-site", "one-pop", "two-pop", "nsl"])
 def test_chunked_exclude_peak_is_near_include(small_blocks, stats, kw):
     hap, pos = _data(300_000)
     bins = np.arange(1, 3_000_002, 100_000, dtype=float)
@@ -79,8 +81,11 @@ def test_chunked_exclude_peak_is_near_include(small_blocks, stats, kw):
 
     extra = peak('exclude') - peak('include')
     # A filtered copy would add about 0.9 of the matrix; the keep index and
-    # the kept positions add a few bytes per site.
-    assert extra < 0.25 * hap.nbytes
+    # the kept positions add a few bytes per site. nSL reads views under
+    # 'include' but gathers one block of kept sites at a time under
+    # 'exclude', so it may add one block.
+    block = small_blocks * hap.shape[0] if 'mean_nsl' in stats else 0
+    assert extra < 0.25 * hap.nbytes + block
 
 
 @pytest.mark.parametrize("engine", [windowed_statistics_fused,
@@ -137,6 +142,31 @@ def test_exclude_with_allele_cap_matches_prefiltered_include(
     complete = pos[~(hap[POPS['a'] + POPS['b']] < 0).any(axis=0)]
     expected = np.diff(np.searchsorted(complete, bins, side='left'))
     np.testing.assert_array_equal(got['n_variants'], expected)
+
+
+
+@pytest.mark.parametrize("engine", [windowed_statistics_fused,
+                                    windowed_statistics_fused_chunked])
+@pytest.mark.parametrize("kw", [{}, {'population': 'b'}], ids=["all-rows", "one-pop"])
+def test_mean_nsl_in_small_blocks_matches_prefiltered_include(monkeypatch, engine, kw):
+    # Under 'exclude' and the allele cap, mean_nsl scans the kept sites a
+    # block at a time; the scores equal one scan of a matrix that holds only
+    # the kept sites.
+    monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
+                        lambda n, memory_fraction=0.35: 37)
+    hap, pos = _data(2_000, seed=5)
+    hap[45, 300] = 9            # over the kernels' allele capacity
+    bins = np.arange(1, 20_002, 2_000, dtype=float)
+    with pytest.warns(Warning):
+        got = engine(_hm(hap, pos), bins, statistics=('mean_nsl',),
+                     missing_data='exclude', **kw)
+    rows = POPS[kw['population']] if kw else slice(None)
+    keep = (~(hap[rows] < 0).any(axis=0)) & (hap[rows].max(axis=0) < 8)
+    assert 0 < keep.sum() < hap.shape[1]
+    ref = engine(_hm(hap[:, keep], pos[keep]), bins, statistics=('mean_nsl',),
+                 missing_data='include', **kw)
+    np.testing.assert_allclose(got['mean_nsl'], ref['mean_nsl'],
+                               rtol=1e-12, equal_nan=True)
 
 
 def test_site_has_missing_reads_population_rows_in_blocks(monkeypatch):

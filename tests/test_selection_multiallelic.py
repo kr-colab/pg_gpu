@@ -12,6 +12,7 @@ external oracle. The multiallelic path is validated three ways:
     the GPU per-allele scores on genuinely triallelic data.
 """
 
+import cupy as cp
 import numpy as np
 import pytest
 import allel
@@ -254,3 +255,34 @@ class TestMeanNSL:
         df = windowed_analysis(hm, window_size=5000, statistics=["mean_nsl"])
         assert "mean_nsl" in df.columns
         assert np.isfinite(df["mean_nsl"].to_numpy()).any()
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 50, 199])
+def test_nsl_scores_in_blocks_equal_one_scan(chunk):
+    # The scan carries each pair's shared length from one block to the
+    # next, so any split gives the scores of one scan of every site, with
+    # missing calls and a multiallelic site among them.
+    rng = np.random.default_rng(4)
+    hap = rng.integers(0, 2, (24, 200)).astype(np.int8)
+    hap[rng.random(hap.shape) < 0.03] = -1
+    hap[:6, 40] = 2
+    h = cp.asarray(hap).T
+    whole = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2)
+    split = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2, chunk=chunk)
+    np.testing.assert_array_equal(cp.asnumpy(split), cp.asnumpy(whole))
+
+
+def test_nsl_exclude_in_small_blocks_matches_prefiltered(monkeypatch):
+    # Under 'exclude' the complete sites are gathered a block at a time; the
+    # scores equal nsl of a matrix that holds only those sites.
+    monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
+                        lambda n, memory_fraction=0.35: 7)
+    rng = np.random.default_rng(6)
+    hap = rng.integers(0, 2, (20, 150)).astype(np.int8)
+    hap[rng.random(hap.shape) < 0.01] = -1
+    hap[:5, 60] = 2
+    pos = np.arange(150, dtype=np.int64) * 10
+    complete = ~(hap < 0).any(axis=0)
+    got = selection.nsl(HaplotypeMatrix(hap, pos), missing_data='exclude')
+    ref = selection.nsl(HaplotypeMatrix(hap[:, complete], pos[complete]))
+    np.testing.assert_array_equal(got, ref)

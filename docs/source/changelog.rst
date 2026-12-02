@@ -653,9 +653,9 @@ Bug fixes
   memory of ``'include'``. The scatter engines keep the complete sites'
   entries of their per-site allele counts. The allele-cap filter uses the same index, so
   the kernels' input no longer needs a filtered copy either. Results do
-  not change. A request with ``mean_nsl``, Garud's H next to other
-  statistics, or the per-window LD and distance statistics still builds
-  the filtered copy, and so do ``mu_sfs``, ``daf_hist`` and
+  not change. A request with Garud's H next to other statistics, or the
+  per-window LD and distance statistics, still builds the filtered copy,
+  and so do ``mu_sfs``, ``daf_hist`` and
   ``het_expected`` when the allele cap drops a site.
 * Under ``missing_data='exclude'``, with ``n_total_sites`` set and no
   chromosome bounds or mask, the fused engines and the two-population
@@ -1180,6 +1180,14 @@ Bug fixes
   had the same problem under both modes: a site over the cap in ``pop2``
   only also dropped out of the single-population statistics. Each group
   now judges the cap over its own rows too.
+* The windowed ``mean_nsl`` built a filtered copy of the whole matrix
+  under ``missing_data='exclude'`` or when the allele cap dropped a
+  site, also in the chunked engine, which hands ``mean_nsl`` to the
+  single-shot one. A matrix that the dispatcher sent to the chunked
+  engine because of its size could then run out of GPU memory. The nSL
+  scan now carries each haplotype pair's shared length from one block of
+  kept sites to the next, so it gathers one block at a time and gives
+  the same scores as one scan of the whole region.
 
 New warnings
 ~~~~~~~~~~~~
