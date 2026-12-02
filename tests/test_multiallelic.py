@@ -6,12 +6,14 @@ scikit-allel where it coincides (pi). The biallelic control confirms parity on
 biallelic data. Fixtures live in conftest.py (multiallelic_ts / multiallelic_hm).
 """
 
+import warnings
+
 import numpy as np
 import allel
 import pytest
 
 from pg_gpu import HaplotypeMatrix
-from pg_gpu import BiallelicOnlyWarning
+from pg_gpu import BiallelicOnlyWarning, UnpolarizedDataWarning
 from pg_gpu import diversity
 from pg_gpu import sfs
 from pg_gpu.diversity import FrequencySpectrum
@@ -24,6 +26,16 @@ def _a1(n):
 def _strict_biallelic_mask(G):
     """Sites whose sample alleles are exactly {0, 1}."""
     return (G.max(axis=1) == 1) & (G == 0).any(axis=1) & (G == 1).any(axis=1)
+
+
+def _fs_kept_mask(G):
+    """Sites FrequencySpectrum keeps: at most one distinct non-reference
+    allele present, computed independently of FrequencySpectrum itself."""
+    n_alleles = int(G.max()) + 1
+    n_non_ref_present = np.zeros(G.shape[0], dtype=int)
+    for a in range(1, n_alleles):
+        n_non_ref_present += (G == a).any(axis=1)
+    return n_non_ref_present <= 1
 
 
 def _expected_segregating(hap, exclude=False):
@@ -255,15 +267,35 @@ class TestPerAlleleSFS:
         assert np.asarray(sfs.sfs(derived)).sum() == 0
         assert np.asarray(sfs.sfs(ancestral)).sum() == 0
 
-    def test_freqspec_theta_h_l_match_scalar(self, multiallelic_hm):
-        # theta_h / theta_l are additive per allele, so the SFS path equals the
-        # scalar path even on multiallelic data.
+    def test_freqspec_drops_multiallelic_sites(self, multiallelic_hm):
+        # A 3+-allele site is dropped, not approximated, so a FrequencySpectrum
+        # built from data with real multiallelic sites diverges from the
+        # scalar functions, which cover every site.
         _, hm = multiallelic_hm
-        fs = FrequencySpectrum(hm)
-        np.testing.assert_allclose(fs.theta('theta_h'),
-                                   diversity.theta_h(hm, span_normalize=False), rtol=1e-9)
-        np.testing.assert_allclose(fs.theta('theta_l'),
-                                   diversity.theta_l(hm, span_normalize=False), rtol=1e-9)
+        with pytest.warns(BiallelicOnlyWarning, match="biallelic"):
+            fs = FrequencySpectrum(hm)
+        for name, fn in [('pi', diversity.pi), ('watterson', diversity.theta_w),
+                         ('theta_h', diversity.theta_h), ('theta_l', diversity.theta_l)]:
+            assert not np.isclose(fs.theta(name), fn(hm, span_normalize=False), rtol=1e-6)
+        assert fs.n_segregating != diversity.segregating_sites(hm)
+
+    def test_freqspec_diverges_only_on_the_sites_it_drops(self, multiallelic_hm):
+        # The divergence from the scalar functions on mixed data is exactly
+        # the sites FrequencySpectrum drops: computed on an independently
+        # derived mask of just the sites it keeps, every estimator matches
+        # the scalar functions there, while still diverging on the full data.
+        ts, hm = multiallelic_hm
+        G = ts.genotype_matrix()
+        kept = _fs_kept_mask(G)
+        assert 0 < kept.sum() < len(kept)
+        hm_kept = hm.get_subset(np.where(kept)[0])
+        with pytest.warns(BiallelicOnlyWarning, match="biallelic"):
+            fs = FrequencySpectrum(hm)
+        for name, fn in [('pi', diversity.pi), ('watterson', diversity.theta_w),
+                         ('theta_h', diversity.theta_h), ('theta_l', diversity.theta_l)]:
+            np.testing.assert_allclose(fs.theta(name),
+                                       fn(hm_kept, span_normalize=False), rtol=1e-9)
+            assert not np.isclose(fs.theta(name), fn(hm, span_normalize=False), rtol=1e-6)
 
     def test_freqspec_matches_scalar_biallelic(self, multiallelic_hm):
         # On biallelic data every estimator agrees between the two paths.
@@ -276,14 +308,50 @@ class TestPerAlleleSFS:
             np.testing.assert_allclose(fs.theta(name),
                                        fn(hm_bi, span_normalize=False), rtol=1e-9)
 
-    def test_freqspec_pi_diverges_from_scalar_on_multiallelic(self, multiallelic_hm):
-        # Documented divergence (issue #100): the marginal SFS overcounts pi on
-        # multiallelic data; the scalar diversity.pi is authoritative.
-        _, hm = multiallelic_hm
-        pi_sfs = FrequencySpectrum(hm).theta('pi')
-        pi_scalar = diversity.pi(hm, span_normalize=False)
-        assert pi_sfs > pi_scalar
-        assert not np.isclose(pi_sfs, pi_scalar, rtol=1e-6)
+    @pytest.mark.parametrize("hap", [
+        [1, 1, 1, 2, 2, 2],      # symmetric 3/3 split
+        [1, 1, 2, 2, 2, 2],      # asymmetric 2/4 split
+    ])
+    def test_freqspec_drops_reference_absent_two_allele_sites(self, hap):
+        # A site with the reference absent and two alternates present implies
+        # two mutations under infinite sites, the same as a true 3+-allele
+        # site, so it is dropped the same way and counted the same warning.
+        hm = HaplotypeMatrix(np.array(hap, dtype=np.int8).reshape(-1, 1),
+                              np.array([100]), 0, 200)
+        with pytest.warns(BiallelicOnlyWarning, match="biallelic"):
+            fs = FrequencySpectrum(hm)
+        assert fs.n_max == 0
+        assert fs.n_segregating == 0
+
+    @pytest.mark.filterwarnings("ignore::pg_gpu._warnings.BiallelicOnlyWarning")
+    def test_freqspec_warns_unpolarized_on_a_reference_absent_drop(self):
+        # Which sites this drops depends on which allele is code 0, so pi,
+        # Watterson, and Tajima's D read it on data with such a site, even
+        # though their weight itself is symmetric.
+        hap = np.array([1, 1, 2, 2, 2, 2], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200)
+        assert hm.polarized is False
+        with pytest.warns(UnpolarizedDataWarning, match="code 0"):
+            FrequencySpectrum(hm)
+
+    def test_freqspec_silent_unpolarized_on_a_reference_present_drop(self):
+        # A true 3+-allele site is dropped the same way regardless of which
+        # present allele is code 0, so it does not trigger the warning.
+        hap = np.array([0, 1, 2, 3, 0, 1], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200)
+        assert hm.polarized is False
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            FrequencySpectrum(hm)
+        assert not any(issubclass(w.category, UnpolarizedDataWarning) for w in caught)
+
+    def test_freqspec_silent_unpolarized_on_a_polarized_reference_absent_drop(self):
+        hap = np.array([1, 1, 2, 2, 2, 2], dtype=np.int8).reshape(-1, 1)
+        hm = HaplotypeMatrix(hap, np.array([100]), 0, 200, polarized=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            FrequencySpectrum(hm)
+        assert not any(issubclass(w.category, UnpolarizedDataWarning) for w in caught)
 
 
 class TestJointSFS:

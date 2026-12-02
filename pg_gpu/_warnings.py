@@ -292,7 +292,7 @@ class BiallelicOnlyWarning(UserWarning):
     """
 
 
-def _warn_biallelic_only(n_dropped, *, context, action="dropped"):
+def _warn_biallelic_only(n_dropped, *, context, action="dropped", phrase=None):
     """Emit ``BiallelicOnlyWarning`` that ``context`` handled ``n_dropped`` sites.
 
     A no-op when ``n_dropped`` is 0, so callers can pass a raw count
@@ -300,16 +300,21 @@ def _warn_biallelic_only(n_dropped, *, context, action="dropped"):
     (e.g. ``"GenotypeMatrix.from_vcf"``, ``"patterson_d"``) and leads the
     message. ``action`` says what happened to the sites: the default
     ``"dropped"`` fits filtering paths; the zarr loaders pass
-    ``"recoded to all-missing rows"`` because they keep every row.
+    ``"recoded to all-missing rows"`` because they keep every row. ``phrase``
+    replaces the default ``"{n_dropped} multiallelic site(s) {action}"``
+    segment outright (it must include the count itself), for a caller whose
+    dropped sites are not all literally multiallelic, e.g. ``FrequencySpectrum``
+    also drops a two-allele, reference-absent site.
     """
     n_dropped = int(n_dropped)
     if n_dropped <= 0:
         return
+    if phrase is None:
+        phrase = f"{n_dropped} multiallelic site(s) {action}"
     warnings.warn(
         # "is defined on biallelic sites" is the phrase the test suite's
         # warning filter keys on (pyproject.toml); a test pins it.
-        f"{context} is defined on biallelic sites; {n_dropped} "
-        f"multiallelic site(s) {action}. To silence:\n"
+        f"{context} is defined on biallelic sites; {phrase}. To silence:\n"
         "    import warnings\n"
         "    from pg_gpu import BiallelicOnlyWarning\n"
         "    warnings.filterwarnings('ignore', category=BiallelicOnlyWarning)",

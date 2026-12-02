@@ -31,11 +31,12 @@ the rule is removed and the cell flips to a pass.
 """
 
 from collections import namedtuple
+import warnings
 
 import numpy as np
 import pytest
 
-from pg_gpu import HaplotypeMatrix, diversity, divergence
+from pg_gpu import HaplotypeMatrix, diversity, divergence, BiallelicOnlyWarning
 from pg_gpu.diversity import FrequencySpectrum
 from pg_gpu.windowed_analysis import (
     WindowedAnalyzer,
@@ -322,8 +323,7 @@ _STATS = {
         None, "fst_wc", "fst_wc", "fst_wc"),
     # The Achaz eta-family: the per-allele scalar path (via diversity_stats) is
     # the reference; the SFS dot-product (FrequencySpectrum.theta) is the one
-    # path checked against it. Both are per-allele-correct, so they agree on
-    # every condition (no xfail), and eta is not a windowed stat.
+    # path checked against it. Not a windowed stat.
     **{name: _Stat(
         False, "value",
         lambda hm, md, name=name: diversity.diversity_stats(
@@ -343,7 +343,12 @@ def _path_scalar(hm, stat, missing_data):
 
 
 def _path_fs(hm, stat, missing_data):
-    fs = FrequencySpectrum(hm, missing_data=missing_data)
+    # Multiallelic data makes BiallelicOnlyWarning fire, which pyproject.toml
+    # turns into an error; ignore it here so the real values are compared
+    # instead of the construction raising before _assert_agrees runs.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", BiallelicOnlyWarning)
+        fs = FrequencySpectrum(hm, missing_data=missing_data)
     return float(_STATS[stat].fs(fs))
 
 
@@ -397,10 +402,10 @@ def _supported_paths(stat):
 # Known divergences and engine limitations -> xfail with a reason
 # ---------------------------------------------------------------------------
 
-_FS_MULTIALLELIC = (
-    "on multiallelic sites the FrequencySpectrum builds a per-allele SFS whose "
-    "segregating-class count and pi differ from the scalar's per-allele counts, "
-    "so the SFS-derived estimators that depend on them diverge. #100"
+_FS_DROPS_MULTIALLELIC = (
+    "FrequencySpectrum drops any site with two or more non-reference alleles "
+    "present, consistent with the infinite-sites assumption behind the Achaz "
+    "framework, so it does not cover every site the scalar functions do."
 )
 
 # (stat, path) -> list of (reason, conditions) rules; the first rule whose
@@ -410,14 +415,21 @@ _FS_MULTIALLELIC = (
 # skip is handled separately, so a fused rule with conditions=None never reaches
 # the (skipped) missing_exclude cell.
 _XFAILS = {
-    # FS per-allele SFS diverges from the scalar per-allele counts (multiallelic).
-    ("tajimas_d", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("normalized_fay_wu_h", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("zeng_e", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("pi", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("theta_w", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("segregating_sites", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
-    ("fay_wu_h", "fs"): [(_FS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    # FS drops the multiallelic sites outright, so it does not see every
+    # site the scalar functions do.
+    ("tajimas_d", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("normalized_fay_wu_h", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("zeng_e", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("pi", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("theta_w", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("segregating_sites", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("fay_wu_h", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("theta_h", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("theta_l", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("eta1", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("eta1_star", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("minus_eta1", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
+    ("minus_eta1_star", "fs"): [(_FS_DROPS_MULTIALLELIC, _WHEN_MULTIALLELIC)],
 }
 
 
@@ -443,7 +455,10 @@ def _cases():
                 kind, reason = _status(stat, path, condition)
                 marks = []
                 if kind == "xfail":
-                    marks.append(pytest.mark.xfail(reason=reason, strict=True))
+                    # raises=AssertionError: an unrelated exception must
+                    # fail the test, not silently satisfy the xfail.
+                    marks.append(pytest.mark.xfail(reason=reason, strict=True,
+                                                   raises=AssertionError))
                 elif kind == "skip":
                     marks.append(pytest.mark.skip(reason=reason))
                 yield pytest.param(condition, stat, path, marks=marks,
