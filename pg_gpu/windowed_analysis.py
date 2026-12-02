@@ -1021,9 +1021,9 @@ class _WindowAccumulator:
         return out
 
 def _windows_emptied_by_exclude(pre_positions, post_windows, win_starts = None, win_stops = None, var_starts = None, var_stops = None):
-    """Returns a boolean array indicating whether a window was completely emptied by 
-    excluding missing data. In the case of snp windows, use ``var_starts`` and ``var_stops``, which must be the raw start/stop indices before data was excluded. 
-    Use ``win_starts``/``win_stops`` for bp and regions windows. 
+    """Returns a boolean array indicating whether a window was completely emptied by
+    excluding missing data. In the case of snp windows, use ``var_starts`` and ``var_stops``, which must be the raw start/stop indices before data was excluded.
+    Use ``win_starts``/``win_stops`` for bp and regions windows.
     """
     if var_starts is not None:
         pre_windows = _WindowAccumulator(None, var_starts, var_stops)
@@ -1076,7 +1076,7 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     else:
         matrix = haplotype_matrix
 
-    # Capture the full positions for per-window membership; 
+    # Capture the full positions for per-window membership;
     # preserve pre-exclude for the emptied-window check below.
     pos_gpu = matrix.positions
     pos_gpu_pre_exclude = pos_gpu
@@ -1132,7 +1132,7 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     n_variants_per_window = windows.counts().get()
     results = _init_window_results(
         haplotype_matrix, chrom, win_starts, win_stops,
-        n_variants=n_variants_per_window, 
+        n_variants=n_variants_per_window,
         inclusive_end = True if var_starts is not None else False)
 
     spans, zero_span = _scatter_spans(results['n_accessible'], span_normalize)
@@ -1144,7 +1144,7 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     excluded_to_empty = None
     if missing_data == 'exclude' and (stats_set & (_RATE_STATS | {'max_daf'})):
         excluded_to_empty = _windows_emptied_by_exclude(
-            pos_gpu_pre_exclude, windows, win_starts, win_stops, 
+            pos_gpu_pre_exclude, windows, win_starts, win_stops,
             var_starts=var_starts, var_stops=var_stops)
 
     # Determine which theta estimators are needed as intermediates
@@ -1280,7 +1280,7 @@ def _windowed_twopop_scatter(haplotype_matrix, window_size, step_size,
 
     hap1 = mat1.haplotypes
     hap2 = mat2.haplotypes
-    
+
     if missing_data == 'exclude':
         # This engine reads the populations only through per-site arrays,
         # so 'exclude' keeps the entries of the sites complete in both
@@ -1953,12 +1953,12 @@ def _windowed_analysis(haplotype_matrix: HaplotypeMatrix,
         pos_np = cp.asnumpy(positions)
         win_starts = pos_np[var_starts.get()]
         win_stops = pos_np[var_stops.get() - 1]
-    
+
     if len(win_starts) == 0:
             return pd.DataFrame()
 
     # With two or more populations, each single-population statistic is
-    # computed for each of them. 
+    # computed for each of them.
     # A request with no statistic left (n_variants alone) goes this way too,
     # for its n_variants column.
     if (len(populations or []) >= 2 and (not statistics or any(_is_per_population(s) for s in statistics))):
