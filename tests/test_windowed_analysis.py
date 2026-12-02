@@ -2486,8 +2486,9 @@ def test_custom_statistic_sees_the_unfiltered_window():
 
 
 class TestExcludeAlwaysPrefersFused:
-    """Under 'exclude', every request the fused engine knows now reaches it,
-    not just the ones outside the since-removed _EXCLUDE_FALLBACK_FIRST list."""
+    """Under 'exclude', a request mixing statistics the scatter engines
+    can't jointly serve reaches the fused engine, not the per-window
+    fallback."""
 
     @staticmethod
     def _hm(seed=0, rate=0.02):
@@ -2498,7 +2499,7 @@ class TestExcludeAlwaysPrefersFused:
         return HaplotypeMatrix(hap, np.arange(n_var, dtype=np.int64) * 10)
 
     @pytest.mark.parametrize("stats", [
-        ['pi'], ['garud_h1'], ['pi', 'garud_h1'], ['segregating_sites', 'het_expected'],
+        ['pi', 'garud_h1'], ['segregating_sites', 'het_expected'],
     ])
     def test_routes_to_fused_not_fallback(self, stats):
         from unittest import mock
@@ -2520,10 +2521,9 @@ class TestExcludeAlwaysPrefersFused:
             np.testing.assert_allclose(fast[s], fallback[s], equal_nan=True)
 
     def test_allele_cap_now_differs_from_the_fallback(self):
-        # Accepted cost of removing the routing list: this request used to
-        # reach the fallback (no allele cap; segregating_sites + het_expected
-        # is not servable by the scatter engine, which also has no cap). It
-        # now reaches the fused engine, which drops a site over the cap.
+        # segregating_sites + het_expected isn't servable by a scatter
+        # engine, so it reaches the fused engine, which has an allele cap
+        # the fallback doesn't.
         from pg_gpu._warnings import MultiallelicCapWarning
         n_hap, n_var = 4, 5
         hap = np.zeros((n_hap, n_var), dtype=np.int8)
