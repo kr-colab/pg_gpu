@@ -236,6 +236,55 @@ def test_direct_engines_count_complete_sites_for_garud_only(case, engine):
     np.testing.assert_allclose(got["garud_h1"], ref["garud_h1"], rtol=1e-12)
 
 
+@pytest.mark.parametrize("population", ["p1", None], ids=["p1", "all-rows"])
+@pytest.mark.parametrize("engine", [windowed_statistics_fused, windowed_statistics_fused_chunked])
+def test_direct_engines_give_each_group_its_own_sites(case, engine, population, monkeypatch):
+    # In one direct call, the single-population statistics judge completeness
+    # over their own rows and the two-population ones over pop1 and pop2, so
+    # neither changes when the other joins the request. Site 7 is complete
+    # for p1 only. Small chunks make the chunked engine split the data.
+    monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
+                        lambda n, memory_fraction=0.35: 100)
+    hap, _, _ = case
+    hm = _hm(hap, POPS)
+    kw = dict(bp_bins=np.arange(0, N_VAR * SPACING + 1, WIN), missing_data="exclude")
+    single = ("pi", "theta_w", "tajimas_d", "het_expected", "zns")
+    pair = ("fst", "dxy", "da")
+    mixed = engine(hm, statistics=single + pair, population=population,
+                   pop1="p1", pop2="p2", **kw)
+    alone = engine(hm, statistics=single, population=population, **kw)
+    pair_only = engine(hm, statistics=pair, pop1="p1", pop2="p2", **kw)
+    for s, ref in [(s, alone) for s in single] + [(s, pair_only) for s in pair]:
+        np.testing.assert_allclose(np.asarray(mixed[s], dtype=np.float64),
+                                   np.asarray(ref[s], dtype=np.float64),
+                                   rtol=1e-12, equal_nan=True, err_msg=s)
+    # One count for the row: the sites complete in every named population.
+    complete = hm.exclude_missing_sites(populations=["p1", "p2"])
+    expected = [complete.get_subset_from_range(lo, hi).num_variants for lo, hi in WINDOWS]
+    np.testing.assert_array_equal(mixed["n_variants"], expected)
+
+
+@pytest.mark.filterwarnings("ignore::pg_gpu._warnings.MultiallelicCapWarning")
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+@pytest.mark.parametrize("engine", [windowed_statistics_fused, windowed_statistics_fused_chunked])
+def test_direct_engines_judge_the_allele_cap_per_group(case, engine, missing_data):
+    # A site over the fused allele cap in p2 only drops out of the
+    # two-population statistics, not out of a single-population one on p1.
+    hap, _, _ = case
+    hap = hap.copy()
+    hap[30, 100] = 9
+    hm = _hm(hap, POPS)
+    kw = dict(bp_bins=np.arange(0, N_VAR * SPACING + 1, WIN), missing_data=missing_data)
+    mixed = engine(hm, statistics=("pi", "theta_w", "fst"), population="p1",
+                   pop1="p1", pop2="p2", **kw)
+    alone = engine(hm, statistics=("pi", "theta_w"), population="p1", **kw)
+    pair_only = engine(hm, statistics=("fst",), pop1="p1", pop2="p2", **kw)
+    for s, ref in (("pi", alone), ("theta_w", alone), ("fst", pair_only)):
+        np.testing.assert_allclose(np.asarray(mixed[s], dtype=np.float64),
+                                   np.asarray(ref[s], dtype=np.float64),
+                                   rtol=1e-12, equal_nan=True, err_msg=s)
+
+
 @pytest.mark.parametrize("missing_data", ["include", "exclude"])
 @pytest.mark.parametrize("engine", [windowed_statistics_fused, windowed_statistics_fused_chunked])
 def test_direct_engines_require_both_populations(engine, missing_data):

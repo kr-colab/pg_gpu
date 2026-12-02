@@ -1168,6 +1168,18 @@ Bug fixes
   a window containing a site with an allele index of 8 or higher a
   different value: that site is dropped, with a
   ``MultiallelicCapWarning``, where it used to be included.
+* ``windowed_statistics_fused`` and ``windowed_statistics_fused_chunked``,
+  called directly under ``missing_data='exclude'`` with a population and
+  a ``pop1``/``pop2`` pair in one request, judged completeness over every
+  named population for every statistic. So ``pi`` of ``population``
+  changed when ``fst`` was added to the request. Each single-population
+  statistic now uses the sites complete in ``population``, and each
+  two-population statistic the sites complete in ``pop1`` and ``pop2``,
+  as in the scalar functions and ``windowed_analysis``. ``n_variants``
+  counts the sites complete in every named population. The allele cap
+  had the same problem under both modes: a site over the cap in ``pop2``
+  only also dropped out of the single-population statistics. Each group
+  now judges the cap over its own rows too.
 
 New warnings
 ~~~~~~~~~~~~
