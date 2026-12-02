@@ -1157,6 +1157,17 @@ Bug fixes
   by the store's CHROM column too, and raises ``ValueError`` for a
   contig that the column does not have. A bare ``'start-end'`` span
   still selects by position only.
+* ``windowed_analysis`` under ``missing_data='exclude'`` sent some
+  requests other than a pure single-population scatter request or a
+  pure two-population request -- for example one holding
+  ``het_expected``, a Garud name together with another statistic, or a
+  two-population name together with a single-population one -- to the
+  slower per-window loop rather than the fused engine. These now run on
+  the fused (or chunked)
+  engine like any other ``'exclude'`` request, which is faster but gives
+  a window containing a site with an allele index of 8 or higher a
+  different value: that site is dropped, with a
+  ``MultiallelicCapWarning``, where it used to be included.
 
 New warnings
 ~~~~~~~~~~~~
