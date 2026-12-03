@@ -257,6 +257,29 @@ def test_per_site_after_cap_holds_one_block(monkeypatch):
     assert extra < 0.25 * hap.nbytes + 5_000 * hap.shape[0]
 
 
+
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+@pytest.mark.parametrize("stats", [('zns',), ('mu_ld',), ('dist_var',)],
+                         ids=["zns", "mu_ld", "dist"])
+def test_per_window_statistics_hold_one_window(stats, missing_data):
+    # The per-window LD and distance statistics gather each window's kept
+    # sites; nothing they hold scales with the whole matrix, so on a matrix
+    # of 300 windows the peak stays a small part of it. ZnS's tiles cost a
+    # fixed few tens of MB, so the matrix is wide enough to dwarf them.
+    rng = np.random.default_rng(9)
+    hap = rng.integers(0, 2, (400, 300_000)).astype(np.int8)
+    hap[rng.random(hap.shape) < 1e-4] = -1
+    pos = np.arange(300_000, dtype=np.int64) * 10 + 1
+    bins = np.arange(1, 3_000_002, 10_000, dtype=float)
+    hm = HaplotypeMatrix(cp.asarray(hap), cp.asarray(pos), 1, int(pos[-1]) + 9)
+    cp.get_default_memory_pool().free_all_blocks()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with _PeakBytes() as hook:
+            windowed_statistics_fused(hm, bins, statistics=stats, missing_data=missing_data)
+    assert hook.peak < 0.5 * hap.nbytes
+
+
 def test_site_has_missing_reads_population_rows_in_blocks(monkeypatch):
     monkeypatch.setattr("pg_gpu.haplotype_matrix._ROW_BLOCK_BYTES", 4096)
     hap, pos = _data(5_000, seed=5)

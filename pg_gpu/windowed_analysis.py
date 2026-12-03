@@ -2780,9 +2780,9 @@ class _FusedSites:
     @property
     def matrix(self):
         """``rows`` restricted to the kept sites. The first use copies the
-        kept sites, so only statistics that need them as one matrix (the
-        per-window LD and distance blocks) read it; Garud's H and nSL never
-        do."""
+        kept sites. No statistic of the fused engines reads it: Garud's H,
+        nSL, the per-site statistics and the per-window LD and distance
+        blocks all gather what they need through ``keep``."""
         if self._matrix is None:
             self._matrix = (self.rows if self.keep is None
                             else self.rows._keep_sites(self.keep))
@@ -3249,13 +3249,10 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         from . import ld_statistics
         from . import distance_stats
         ws_np, we_np = win_start.get(), win_stop.get()
-        # These blocks slice the kept sites by window range, and ZnS builds
-        # arrays the size of the matrix, so they read the filtered copy.
-        matrix = sites.matrix
+        rows = sites.rows
 
         stat_arrays = {s: np.full(n_windows, np.nan) for s in perwin_stats}
         need_dist = bool(perwin_stats & _DIST_MOMENT_STATS)
-        need_winmat = bool(perwin_stats - {'zns'})
 
         # zns/omega restrict to biallelic; the excluded multiallelic sites are
         # the same across the scan, so warn once here rather than once per
@@ -3263,20 +3260,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         # own restriction drops nothing and stays silent).
         from ._warnings import _warn_biallelic_only
         if {'zns', 'omega'} & stat_arrays.keys():
-            bmask = matrix._biallelic_mask()
+            bmask = sites.per_site(lambda m: m._biallelic_mask())
             _warn_biallelic_only(int((~bmask).sum()),
                                  context="windowed_analysis")
-
-        # Precompute for fused ZnS path
-        if 'zns' in stat_arrays:
-            # Count on the 0/1 biallelic indicator so {0,2}/{1,2} codings are
-            # handled.
-            ind = matrix._biallelic_indicator()
-            hap_clean = cp.where(ind >= 0, ind, 0).astype(cp.float64)
-            valid_mask = (ind >= 0).astype(cp.float64)
-            # Zeroing hap_clean (not valid_mask) forces dac==0 at multiallelic
-            # sites, so the per-window segregating filter excludes them from ZnS.
-            hap_clean[:, ~bmask] = 0.0
 
         for wi in range(n_windows):
             s, e = int(ws_np[wi]), int(we_np[wi])
@@ -3286,38 +3272,49 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
             if e == s:
                 continue
 
-            if 'zns' in stat_arrays:
-                # Per-window zns defaults to the unbiased sigma_d2
-                # estimator (Ragsdale & Gravel 2019), matching the new
-                # default of ld_statistics.zns(estimator='auto') on
-                # HaplotypeMatrix inputs.
-                stat_arrays['zns'][wi] = ld_statistics._zns_from_precomputed(
-                    hap_clean, valid_mask, s, e,
-                    use_projection=True)
+            # Each window reads only its own kept sites: a view without a
+            # keep index, else a gather of the window's columns. A site's
+            # biallelic indicator and mask depend on that site alone, so
+            # building them per window gives the values a whole-matrix pass
+            # would, without arrays the size of the matrix.
+            cols = sites.columns(s, e)
+            win_mat = HaplotypeMatrix(rows.haplotypes[:, cols], rows.positions[cols],
+                                      phased=rows.phased, ploidy=rows.ploidy,
+                                      polarized=rows.polarized)
 
-            if need_winmat:
-                win_mat = HaplotypeMatrix(matrix.haplotypes[:, s:e],
-                                           matrix.positions[s:e],
-                                           phased=matrix.phased,
-                                           ploidy=matrix.ploidy,
-                                           polarized=matrix.polarized)
-                if 'omega' in stat_arrays:
-                    # Feed already-biallelic input so omega's own restriction
-                    # drops nothing and stays silent; warned once for the scan
-                    # above (_warn_biallelic_only is a no-op at 0).
-                    stat_arrays['omega'][wi] = ld_statistics.omega(
-                        win_mat.restrict_to_biallelic(),
-                        missing_data=missing_data)
-                if 'mu_ld' in stat_arrays:
-                    stat_arrays['mu_ld'][wi] = ld_statistics.mu_ld(win_mat)
-                if need_dist:
-                    v, sk, ku = distance_stats.dist_moments(win_mat)
-                    if 'dist_var' in stat_arrays:
-                        stat_arrays['dist_var'][wi] = v
-                    if 'dist_skew' in stat_arrays:
-                        stat_arrays['dist_skew'][wi] = sk
-                    if 'dist_kurt' in stat_arrays:
-                        stat_arrays['dist_kurt'][wi] = ku
+            if 'zns' in stat_arrays:
+                # Count on the 0/1 biallelic indicator so {0,2}/{1,2} codings
+                # are handled. Zeroing hap_clean (not valid_mask) forces
+                # dac==0 at multiallelic sites, so the segregating filter
+                # excludes them. Per-window zns uses the unbiased sigma_d2
+                # estimator (Ragsdale & Gravel 2019), the default of
+                # ld_statistics.zns(estimator='auto') on HaplotypeMatrix
+                # inputs.
+                ind = win_mat._biallelic_indicator()
+                hap_clean = cp.where(ind >= 0, ind, 0).astype(cp.float64)
+                valid_mask = (ind >= 0).astype(cp.float64)
+                hap_clean[:, ~win_mat._biallelic_mask()] = 0.0
+                stat_arrays['zns'][wi] = ld_statistics._zns_from_precomputed(
+                    hap_clean, valid_mask, 0, e - s, use_projection=True)
+                del ind, hap_clean, valid_mask
+
+            if 'omega' in stat_arrays:
+                # Feed already-biallelic input so omega's own restriction
+                # drops nothing and stays silent; warned once for the scan
+                # above (_warn_biallelic_only is a no-op at 0).
+                stat_arrays['omega'][wi] = ld_statistics.omega(
+                    win_mat.restrict_to_biallelic(),
+                    missing_data=missing_data)
+            if 'mu_ld' in stat_arrays:
+                stat_arrays['mu_ld'][wi] = ld_statistics.mu_ld(win_mat)
+            if need_dist:
+                v, sk, ku = distance_stats.dist_moments(win_mat)
+                if 'dist_var' in stat_arrays:
+                    stat_arrays['dist_var'][wi] = v
+                if 'dist_skew' in stat_arrays:
+                    stat_arrays['dist_skew'][wi] = sk
+                if 'dist_kurt' in stat_arrays:
+                    stat_arrays['dist_kurt'][wi] = ku
 
         results.update(stat_arrays)
 
