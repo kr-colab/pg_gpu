@@ -662,27 +662,6 @@ def _zns_from_precomputed(hap_clean, valid_mask, col_start, col_end,
     return total / n_pairs if n_pairs > 0 else float('nan')
 
 
-def _drop_undefined_sites(r2_matrix):
-    """Drop sites whose r2 is undefined for every pair.
-
-    The matrix builders mark undefined pairs NaN: ``pairwise_r2`` the
-    whole row and column of a monomorphic or multiallelic site,
-    ``_r2_matrix_diploid`` those of a site with no dosage variance, and
-    ``_build_sigma_d2_matrix`` each pair it cannot estimate.
-    No-op on a finite matrix. Only drops whole rows/cols; a single
-    undefined pair within an otherwise-defined site is left in place.
-    ``zns`` and ``omega`` separately count only their defined pairs, so
-    a scattered NaN doesn't bias them; other callers of this function
-    would need the same care.
-    """
-    finite = ~cp.isnan(r2_matrix)
-    cp.fill_diagonal(finite, False)
-    good = cp.where(cp.any(finite, axis=1))[0]
-    if int(good.shape[0]) == r2_matrix.shape[0]:
-        return r2_matrix
-    return r2_matrix[cp.ix_(good, good)]
-
-
 @_phase_dependent
 def zns(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     """Kelly's ZnS: mean pairwise r-squared across all SNP pairs.
@@ -754,9 +733,8 @@ def zns(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
         r2_matrix_or_matrix = GenotypeMatrix.from_haplotype_matrix(biallelic)
 
     r2_matrix = _resolve_r2_matrix(r2_matrix_or_matrix, missing_data)
-    # Undefined sites carry NaN rows; nansum skips them without the
-    # compacting copy _drop_undefined_sites would make (omega needs that
-    # copy for its prefix sums; a scalar mean does not).
+    # Undefined sites carry NaN rows; nansum skips them without a
+    # compacting copy.
     finite = ~cp.isnan(r2_matrix)
     cp.fill_diagonal(finite, False)
     # Count the defined pairs, not m * (m - 1): a scattered undefined pair
@@ -870,52 +848,100 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
                 r2_matrix_or_matrix)
 
     if estimator == 'sigma_d2':
-        r2_matrix = _build_sigma_d2_matrix(r2_matrix_or_matrix,
-                                           missing_data=missing_data)
+        # Built tile by tile from the 0/1 arrays, never as an m x m matrix.
+        hap_clean, valid_mask, m = _prepare_segregating(r2_matrix_or_matrix,
+                                                        missing_data)
+
+        def tile(i0, i1, j0, j1):
+            return _tile_sigma_d2(hap_clean[:, i0:i1], valid_mask[:, i0:i1],
+                                  hap_clean[:, j0:j1], valid_mask[:, j0:j1])
     else:
         r2_matrix = _resolve_r2_matrix(r2_matrix_or_matrix, missing_data)
+        m = r2_matrix.shape[0]
 
-    # Sites with no defined r^2 carry NaN rows/cols; drop them so the block
-    # means are over defined pairs.
-    r2_matrix = _drop_undefined_sites(r2_matrix)
+        def tile(i0, i1, j0, j1):
+            block = r2_matrix[i0:i1, j0:j1]
+            defined = ~cp.isnan(block)
+            return cp.where(defined, block, 0.0), defined
+    return _omega_from_tiles(tile, m)
 
-    m = r2_matrix.shape[0]
+
+# Bytes the omega tile loop holds per pair of a tile: the sigma_d2 tile's
+# haplotype-pattern counts and products, its value and valid arrays, and the
+# masked copies the marginal sums reduce.
+_OMEGA_BYTES_PER_PAIR = 160
+
+
+def _omega_tile_size(free=None, memory_fraction=0.25):
+    """Sites per side of one omega tile, from free GPU memory."""
+    import math
+    if free is None:
+        free = cp.cuda.Device().mem_info[0]
+    return max(64, math.isqrt(int(free * memory_fraction) // _OMEGA_BYTES_PER_PAIR))
+
+
+def _omega_from_tiles(tile, m, tile_size=None):
+    """Kim and Nielsen's omega from r^2 tiles of ``m`` sites.
+
+    ``tile(i0, i1, j0, j1)`` gives the values of sites ``[i0, i1)`` against
+    ``[j0, j1)`` and which pairs are defined (an undefined value is 0).
+    Every block mean the split points need comes from four per-site sums
+    over the pairs ``i < j``: each site's r^2 sum and defined-pair count
+    against later sites (its row) and against earlier sites (its column).
+    For a split at ``l``, the left block is the prefix of the column sums
+    to ``l``, left plus cross is the prefix of the row sums, and the right
+    block is the rest. So no m x m array is kept, only one tile at a time.
+    A site with no defined pair, which the matrix form drops, adds 0 to
+    every sum, so it is dropped from the sums after the loop.
+    """
+    if m < 2:
+        return float('nan')
+    step = min(m, tile_size or _omega_tile_size())
+    row_sum = cp.zeros(m, dtype=cp.float64)
+    col_sum = cp.zeros(m, dtype=cp.float64)
+    row_cnt = cp.zeros(m, dtype=cp.int64)
+    col_cnt = cp.zeros(m, dtype=cp.int64)
+    has_pair = cp.zeros(m, dtype=bool)
+    for i0 in range(0, m, step):
+        i1 = min(i0 + step, m)
+        for j0 in range(i0, m, step):
+            j1 = min(j0 + step, m)
+            values, defined = tile(i0, i1, j0, j1)
+            if i0 == j0:
+                # Only the pairs i < j of a diagonal tile.
+                upper = cp.triu(cp.ones(defined.shape, dtype=bool), k=1)
+                defined = defined & upper
+                values = cp.where(defined, values, 0.0)
+            row_sum[i0:i1] += values.sum(axis=1)
+            col_sum[j0:j1] += values.sum(axis=0)
+            row_cnt[i0:i1] += defined.sum(axis=1)
+            col_cnt[j0:j1] += defined.sum(axis=0)
+            has_pair[i0:i1] |= defined.any(axis=1)
+            has_pair[j0:j1] |= defined.any(axis=0)
+            del values, defined
+
+    keep = cp.where(has_pair)[0]
+    m = int(keep.size)
     if m < 5:
         return float('nan')
-
-    # work with upper triangle only (i < j), matching diploSHIC
-    r2 = cp.triu(r2_matrix, k=1)
-    undefined = cp.isnan(r2)
-    # A scattered undefined pair (both its sites otherwise fine) must not
-    # propagate through cumsum, and the pair counts below can't assume
-    # full density the way a closed-form formula would. defined is built
-    # from r2_matrix directly (not r2) so triu's own zeroed-out lower
-    # triangle/diagonal isn't miscounted as defined pairs.
-    r2 = cp.where(undefined, 0.0, r2)
-    defined = cp.triu((~cp.isnan(r2_matrix)).astype(cp.int64), k=1)
-
-    # 2D prefix sums on upper triangle, of both the r^2 values and which
-    # pairs are defined
-    S = cp.cumsum(cp.cumsum(r2, axis=0), axis=1)
-    C = cp.cumsum(cp.cumsum(defined, axis=0), axis=1)
+    row_sum, col_sum = row_sum[keep], col_sum[keep]
+    row_cnt, col_cnt = row_cnt[keep], col_cnt[keep]
 
     # partition points l = 3..m-2 (matching diploSHIC)
-    l_vals = cp.arange(3, m - 1)
+    last = cp.arange(3, m - 1) - 1
+    col_prefix = cp.cumsum(col_sum)
+    row_prefix = cp.cumsum(row_sum)
+    col_cnt_prefix = cp.cumsum(col_cnt)
+    row_cnt_prefix = cp.cumsum(row_cnt)
 
-    # left block: upper triangle pairs (i,j) with i < j < l
-    left_sum = S[l_vals - 1, l_vals - 1]
-    left_count = C[l_vals - 1, l_vals - 1]
-
-    # total upper triangle sum
-    total_upper = S[m - 1, m - 1]
-    total_count = C[m - 1, m - 1]
-
-    # cross block: pairs (i,j) with i < l and j >= l
-    cross_sum = S[l_vals - 1, m - 1] - left_sum
-    cross_count = C[l_vals - 1, m - 1] - left_count
-
-    # right block: pairs (i,j) with i >= l and j > i (upper triangle of right block)
-    right_sum = total_upper - left_sum - cross_sum
+    # left block: pairs i < j < l; cross block: i < l <= j
+    left_sum = col_prefix[last]
+    left_count = col_cnt_prefix[last]
+    cross_sum = row_prefix[last] - left_sum
+    cross_count = row_cnt_prefix[last] - left_count
+    total_sum = col_prefix[-1]
+    total_count = col_cnt_prefix[-1]
+    right_sum = total_sum - left_sum - cross_sum
 
     n_within = total_count - cross_count
     n_cross = cross_count
@@ -1032,7 +1058,7 @@ def _resolve_r2_matrix(r2_matrix_or_matrix, missing_data='include'):
         # Haplotypes: drop non-segregating sites here. Diploids cannot use
         # the same test -- an all-heterozygous site segregates but has
         # constant dosage -- so _r2_matrix_diploid NaN-marks zero-variance
-        # rows and the reducers drop them via _drop_undefined_sites.
+        # rows and the reducers skip their undefined pairs.
         if isinstance(mat, HaplotypeMatrix):
             return mat.restrict_to_segregating().pairwise_r2().astype(cp.float64)
         else:

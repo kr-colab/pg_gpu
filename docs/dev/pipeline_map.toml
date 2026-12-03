@@ -1789,7 +1789,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "NaN when fewer than five sites have a defined r^2, or no partition has a positive cross-partition LD sum"
 parallel = ["ld_statistics._tile_sigma_d2"]
-notes = "Its sigma_d2 matrix comes from ld_statistics._build_sigma_d2_matrix, which uses ld_statistics._tile_sigma_d2, the pair rule that zns uses."
+notes = "ld_statistics._omega_from_tiles takes every block sum from per-site row and column sums over r^2 tiles, so it holds one tile (ld_statistics._omega_tile_size, from free memory), not an m x m matrix. The sigma_d2 tiles come straight from ld_statistics._tile_sigma_d2, the pair rule that zns uses; the r2 and rogers_huff matrices (ld_statistics._resolve_r2_matrix) are built whole and read in tiles. A site with no defined pair is dropped after the sums."
 
 [functions."ld_statistics.mu_ld"]
 # signature: (haplotype_matrix, missing_data)
