@@ -686,6 +686,21 @@ def _format_sample_list(names, idx, limit=6):
     return head
 
 
+def _raise_mixed_ploidy_pad(names, idx, source, *, partial=False):
+    """Raise for bio2zarr's ploidy-pad sentinel (-2): a haploid call padded
+    out to a ploidy-2 axis. ``partial`` notes that only the chunk read so
+    far has been checked, when the caller sees the store one chunk at a
+    time rather than the whole requested read at once."""
+    listed = _format_sample_list(names, idx)
+    later = " (at least -- a later chunk could hold more)" if partial else ""
+    raise ValueError(
+        f"{source} contains a mixed-ploidy pad value (-2) for sample(s) "
+        f"{listed}{later}. pg_gpu loads these as diploid, so each haploid "
+        f"call becomes a half-missing diploid -- doubling the haplotype "
+        f"count and biasing every statistic. Haploid calls load only from "
+        f"a store with a ploidy axis of 1 (see {ISSUE_URL}).")
+
+
 def _require_supported_ploidy(ploidy, source):
     """Raise unless the ploidy axis is 1 or 2, the layouts a
     HaplotypeMatrix can hold."""
@@ -756,10 +771,11 @@ def check_diploid_encoding(gt, sample_names=None, source="input",
     ------
     ValueError
         If the array has a ploidy other than 2 (1 passes with
-        ``allow_haploid``), or contains a sample whose
-        calls are all haploid (a called first allele with a padded second
-        allele, and never any diploid call). These are encodings the diploid
-        loaders handle incorrectly with no valid interpretation.
+        ``allow_haploid``), contains bio2zarr's ``-2`` ploidy-pad value for
+        any sample, or contains a sample whose calls are all haploid (a
+        called first allele with a padded second allele, and never any
+        diploid call). These are encodings the diploid loaders handle
+        incorrectly with no valid interpretation.
 
     Warns
     -----
@@ -780,6 +796,13 @@ def check_diploid_encoding(gt, sample_names=None, source="input",
     if allow_haploid and ploidy == 1:
         return
     _require_diploid_ploidy(ploidy, source)
+
+    # -2 is bio2zarr's ploidy-pad sentinel and never a scikit-allel value,
+    # so it is unambiguous evidence of padding even for a sample that is
+    # otherwise genuinely diploid elsewhere (e.g. a male's PAR calls).
+    has_pad = (gt == -2).any(axis=(0, 2))
+    if has_pad.any():
+        _raise_mixed_ploidy_pad(sample_names, np.nonzero(has_pad)[0], source)
 
     a0 = gt[:, :, 0]
     a1 = gt[:, :, 1]

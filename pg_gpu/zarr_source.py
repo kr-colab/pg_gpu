@@ -162,6 +162,11 @@ class ZarrGenotypeSource:
         self.num_haplotypes = self.ploidy * self.num_diploids
         self.num_variants = int(self.site_pos.size)
 
+        # A kvikio fetcher's GPU buffer prototype can't decode this string
+        # array, so read it now rather than when a pad check needs it.
+        self._sample_ids = (list(np.array(self._store["sample_id"]))
+                            if "sample_id" in self._store else [])
+
         self.pop_cols = self._resolve_pop_assignment(pop_assignment)
         self.ancestral_codes = None
         # The positions of the first and last variant. set_ancestral drops
@@ -184,19 +189,11 @@ class ZarrGenotypeSource:
         dips = np.where(mask)[0]
         if dip_indices is not None:
             dips = np.asarray(dip_indices)[dips]
-        names = (list(np.array(self._store["sample_id"]))
-                 if "sample_id" in self._store
+        names = (self._sample_ids if self._sample_ids
                  else [f"diploid index {i}" for i in range(self.num_diploids)])
-        from ._warnings import ISSUE_URL, _format_sample_list
-        listed = _format_sample_list(names, dips)
-        raise ValueError(
-            f"zarr store '{self.path}' contains a mixed-ploidy pad value "
-            f"(-2) for sample(s) {listed} (at least -- a later chunk "
-            f"could hold more). pg_gpu loads these as diploid, so each "
-            f"haploid call becomes a half-missing diploid -- doubling the "
-            f"haplotype count and biasing every statistic. Haploid calls "
-            f"load only from a store with a ploidy axis of 1 (see "
-            f"{ISSUE_URL}).")
+        from ._warnings import _raise_mixed_ploidy_pad
+        _raise_mixed_ploidy_pad(names, dips, f"zarr store '{self.path}'",
+                                partial=True)
 
     def set_ancestral(self, tag, lowercase_known=True, already_polarized=False):
         """Polarize the source by the INFO tag ``tag``.
@@ -395,13 +392,9 @@ class ZarrGenotypeSource:
         block_gpu = (slabs[0] if len(slabs) == 1
                      else cp.concatenate(slabs, axis=1))
         del slabs
-        # block_gpu's diploid axis is each run's full [rlo, rhi) span, in
-        # run order -- not unique_dips, which can skip diploids a run read
-        # but nothing requested.
-        self._raise_if_ploidy_pad(block_gpu, dip_indices=np.concatenate(
-            [np.arange(int(rlo), int(rhi)) for rlo, rhi in zip(run_lo, run_hi)]))
         if rows is not None:
             block_gpu = block_gpu[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(block_gpu, dip_indices=unique_dips)
 
         # Final GPU fancy-index: for each requested hap_col, pick the
         # right (sample, copy) cell.
@@ -463,7 +456,6 @@ class ZarrGenotypeSource:
         block_host = np.asarray(
             self._store["call_genotype"].oindex[zlo:zhi, unique_dips, :]
         )
-        self._raise_if_ploidy_pad(block_host, dip_indices=unique_dips)
         # Ploidy gather on the GPU: at biobank-scale sample subsets
         # (~10 k samples in ``inv`` over hundreds of thousands of
         # variants) the equivalent ``block[:, inv, copy_idx]`` host
@@ -474,6 +466,7 @@ class ZarrGenotypeSource:
         del block_host
         if rows is not None:
             block_gpu = block_gpu[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(block_gpu, dip_indices=unique_dips)
         gm_gpu = block_gpu[:, cp.asarray(inv, dtype=cp.int64),
                             cp.asarray(copy_idx, dtype=cp.int64)]
         del block_gpu
@@ -508,13 +501,7 @@ class ZarrGenotypeSource:
     def _resolve_pop_assignment(self, pop_assignment):
         from .zarr_io import normalize_pop_input
 
-        # Defer the sample_id lookup until we actually need it -- some
-        # test fixtures write minimal VCZ stores without a sample_id
-        # array, and a missing companion .pops.tsv should not need it.
-        if "sample_id" in self._store:
-            sample_ids = list(np.array(self._store["sample_id"]))
-        else:
-            sample_ids = []
+        sample_ids = self._sample_ids
         pop_map = normalize_pop_input(
             pop_assignment, zarr_path=self.path,
             sample_names=sample_ids,
