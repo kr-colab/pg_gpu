@@ -2739,9 +2739,9 @@ class _FusedSites:
     @property
     def matrix(self):
         """``rows`` restricted to the kept sites. The first use copies the
-        kept sites, so only statistics that need them as one matrix (nSL,
-        the per-window LD and distance blocks) read it; Garud's H never
-        does."""
+        kept sites, so only statistics that need them as one matrix (the
+        per-window LD and distance blocks) read it; Garud's H and nSL never
+        do."""
         if self._matrix is None:
             self._matrix = (self.rows if self.keep is None
                             else self.rows._keep_sites(self.keep))
@@ -3093,17 +3093,20 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     if 'mean_nsl' in statistics:
         from . import selection as sel
-        # sites.matrix is already population-subsetted; don't re-subset. nSL
-        # extends haplotypes across sites, so it needs the kept sites as one
-        # matrix (the filtered copy). It is scanned once over this whole
-        # (eager) matrix, so each per-site score sees the full region before being binned into windows. Over a
-        # StreamingHaplotypeMatrix this runs per chunk, truncating the scan at
-        # chunk boundaries (see _stream_windowed_analysis).
-        # nsl() returns (n_var,) for biallelic data and (n_var, n_derived)
-        # when multiallelic focal sites are present; average every finite
-        # (site, allele) score in every window the site belongs to -- the
-        # 2-D per-site mean the accumulator reduces over its finite entries.
-        nsl_2d = cp.asarray(sel.nsl(sites.matrix)).reshape(n_total_var, -1)
+        # nSL extends haplotypes across sites, so each score depends on the
+        # whole region. The scan carries its state from one block of kept
+        # sites to the next (selection._nsl_scores), so it equals one scan of
+        # the kept sites while it gathers only one block at a time, not a
+        # filtered copy of the matrix. Over a StreamingHaplotypeMatrix this
+        # runs per chunk, truncating the scan at chunk boundaries (see
+        # _stream_windowed_analysis). Every finite (site, derived allele)
+        # score is averaged in each window the site belongs to.
+        hap_rows = sites.rows.haplotypes
+        max_focal = (int(hap_rows.max(axis=0)[sites.columns()].max())
+                     if n_total_var else 0)
+        nsl_2d = sel._nsl_scores(
+            lambda lo, hi: hap_rows[:, sites.columns(lo, hi)].T, n_total_var,
+            n_hap, max_focal, gathers=sites.keep is not None)
         results['mean_nsl'] = windows.mean(nsl_2d).get()
 
     if 'het_expected' in statistics:

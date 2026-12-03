@@ -7,7 +7,7 @@ _THREADS_PER_BLOCK = 256
 
 
 def estimate_variant_chunk_size(n_hap, bytes_per_element=4, n_intermediates=3,
-                                 memory_fraction=0.4):
+                                 memory_fraction=0.4, free=None):
     """Estimate how many variants can be processed per chunk.
 
     Parameters
@@ -20,13 +20,16 @@ def estimate_variant_chunk_size(n_hap, bytes_per_element=4, n_intermediates=3,
         Number of intermediate arrays of size (n_hap, chunk_size) created.
     memory_fraction : float
         Fraction of free GPU memory to use.
+    free : int, optional
+        Free GPU memory in bytes; by default the device's.
 
     Returns
     -------
     int
         Number of variants per chunk.
     """
-    free = cp.cuda.Device().mem_info[0]
+    if free is None:
+        free = cp.cuda.Device().mem_info[0]
     budget = int(free * memory_fraction)
     per_variant = n_hap * bytes_per_element * n_intermediates
     chunk = max(1, budget // per_variant)
@@ -79,6 +82,34 @@ def estimate_fused_chunk_size(n_hap, memory_fraction=0.35):
     # Each variant needs n_hap bytes (int8) in the transposed copy
     chunk = max(1, budget // max(n_hap, 1))
     return chunk
+
+
+# Bytes the nSL scan holds per site of a block for each class it scores (the
+# ancestral class and each derived allele): a float64 sum, an int32 count,
+# and the boolean mask of sites where the class has no pair.
+_NSL_BYTES_PER_SITE_CLASS = 13
+
+
+def estimate_nsl_block_size(n_hap, max_focal, gathers, memory_fraction=0.35,
+                            free=None):
+    """Estimate how many sites one block of the nSL scan can hold.
+
+    A block holds the scan's per-site buffers for the ancestral class and
+    each of ``max_focal`` derived alleles, which do not depend on ``n_hap``,
+    and, when the block is a gathered copy (``gathers``), ``n_hap`` int8
+    calls per site. Call it after the full-length outputs are allocated, so
+    ``free`` (by default the device's free memory) excludes them.
+
+    Returns
+    -------
+    int
+        Number of sites per block, at least 1.
+    """
+    per_site = (_NSL_BYTES_PER_SITE_CLASS * (1 + max_focal)
+                + (n_hap if gathers else 0))
+    return estimate_variant_chunk_size(1, bytes_per_element=per_site,
+                                       n_intermediates=1,
+                                       memory_fraction=memory_fraction, free=free)
 
 
 # Bytes a Garud H batch holds per (window, haplotype) pair: the two hashes

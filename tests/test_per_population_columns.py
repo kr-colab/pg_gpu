@@ -16,6 +16,7 @@ counts.
 import importlib
 import warnings
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
@@ -102,6 +103,65 @@ def test_every_single_population_column_gets_the_suffix(missing_data):
     for name in ("pi", "tajimas_d", "singletons", "zns", "garud_h1", "mean_nsl",
                  "daf_bin_0", "n_complete_haplotypes"):
         assert {f"{name}_p1", f"{name}_p2"} <= set(columns), name
+
+
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+def test_every_single_population_column_has_its_own_value(missing_data):
+    # Each population's column holds the value of a request for that
+    # population alone, and the two-population columns the value of a
+    # request for the pair alone.
+    single = ["pi", "tajimas_d", "singletons", "zns", "garud_h1", "mean_nsl", "daf_hist"]
+    pair = ["fst", "dxy"]
+    kw = dict(missing_data=missing_data, span_normalize=False)
+    split = windowed_analysis(_hm(), WINDOW, statistics=single + pair,
+                              populations=["p1", "p2"], **kw)
+    for pop in ("p1", "p2"):
+        own = windowed_analysis(_hm(), WINDOW, statistics=single, populations=[pop], **kw)
+        for column in own.columns.drop(list(wa.CANONICAL_WINDOW_PREFIX)):
+            np.testing.assert_allclose(split[f"{column}_{pop}"].to_numpy(float),
+                                       own[column].to_numpy(float), rtol=1e-12,
+                                       equal_nan=True, err_msg=f"{column}_{pop}")
+    own_pair = windowed_analysis(_hm(), WINDOW, statistics=pair, populations=["p1", "p2"], **kw)
+    for column in pair:
+        np.testing.assert_allclose(split[column].to_numpy(float),
+                                   own_pair[column].to_numpy(float), rtol=1e-12,
+                                   equal_nan=True, err_msg=column)
+
+
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+def test_split_columns_match_the_scalar_functions(missing_data):
+    # The values of a split request, window by window, against the scalar
+    # function on that population's rows (fst on the pair's). mean_nsl
+    # averages the scores of one nSL scan over the population's whole
+    # region, so its reference bins the scalar nsl of those rows.
+    from pg_gpu import ld_statistics, selection
+    from pg_gpu._utils import population_rows
+    df = windowed_analysis(_hm(), WINDOW, statistics=["tajimas_d", "zns", "mean_nsl", "fst"],
+                           populations=["p1", "p2"], missing_data=missing_data)
+    hm = _hm()
+    for pop in ("p1", "p2"):
+        np.testing.assert_allclose(df[f"tajimas_d_{pop}"],
+                                   _scalar(diversity.tajimas_d, pop, missing_data),
+                                   rtol=1e-10, equal_nan=True, err_msg=f"tajimas_d_{pop}")
+        rows = population_rows(hm, pop)
+        zns = [ld_statistics.zns(rows.get_subset_from_range(lo, hi), missing_data=missing_data)
+               for lo, hi in WINDOWS]
+        np.testing.assert_allclose(df[f"zns_{pop}"], zns, rtol=1e-10, equal_nan=True,
+                                   err_msg=f"zns_{pop}")
+        scores = np.asarray(selection.nsl(rows, missing_data=missing_data), dtype=float)
+        kept = (hm.exclude_missing_sites(populations=[pop]) if missing_data == "exclude"
+                else hm).positions
+        kept = cp.asnumpy(kept)
+        nsl = []
+        for lo, hi in WINDOWS:
+            in_window = np.isin(kept, cp.asnumpy(hm.get_subset_from_range(lo, hi).positions))
+            values = scores[in_window]
+            nsl.append(values[np.isfinite(values)].mean() if np.isfinite(values).any() else np.nan)
+        np.testing.assert_allclose(df[f"mean_nsl_{pop}"], nsl, rtol=1e-10, equal_nan=True,
+                                   err_msg=f"mean_nsl_{pop}")
+    fst = [divergence.fst(hm.get_subset_from_range(lo, hi), "p1", "p2", missing_data=missing_data)
+           for lo, hi in WINDOWS]
+    np.testing.assert_allclose(df["fst"], fst, rtol=1e-10, equal_nan=True, err_msg="fst")
 
 
 @pytest.mark.parametrize("stats", [["n_variants"], ["pi"], ["pi", "fst", "zns"]],
