@@ -1196,6 +1196,13 @@ Bug fixes
   statistics to the single-shot one, so a large matrix could run out of
   GPU memory. Each window now gathers only its own kept sites and builds
   the ZnS arrays for those sites. Results do not change.
+* ``omega`` built its r^2 matrix and two 2-D prefix sums of it, about
+  120 bytes per pair of sites: about 1.8 GB for a window of 4000 sites
+  and 46 GB for 20,000. Every block sum it needs comes from per-site row
+  and column sums, so it now reads r^2 a tile at a time, sized to free
+  GPU memory. With the default ``sigma_d2`` estimator no m x m matrix is
+  built at all; the ``r2`` and ``rogers_huff`` matrices are still built
+  whole. Results change only in the last bits of the sums.
 
 New warnings
 ~~~~~~~~~~~~
