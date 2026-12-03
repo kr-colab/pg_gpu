@@ -143,9 +143,9 @@ class ZarrGenotypeSource:
         self.site_pos = all_pos[mask]
 
         cg = self._store["call_genotype"]
-        # The ploidy comes from the store metadata alone (no genotype read).
-        # Haploid calls padded to a ploidy-2 axis are flagged by the eager
-        # loader instead.
+        # The ploidy comes from the store metadata alone (no genotype read);
+        # a haploid call padded to a ploidy-2 axis is a per-chunk check, in
+        # _raise_if_ploidy_pad.
         from ._warnings import _require_supported_ploidy
         self.ploidy = int(cg.shape[2])
         _require_supported_ploidy(self.ploidy, f"zarr store '{self.path}'")
@@ -162,12 +162,38 @@ class ZarrGenotypeSource:
         self.num_haplotypes = self.ploidy * self.num_diploids
         self.num_variants = int(self.site_pos.size)
 
+        # A kvikio fetcher's GPU buffer prototype can't decode this string
+        # array, so read it now rather than when a pad check needs it.
+        self._sample_ids = (list(np.array(self._store["sample_id"]))
+                            if "sample_id" in self._store else [])
+
         self.pop_cols = self._resolve_pop_assignment(pop_assignment)
         self.ancestral_codes = None
         # The positions of the first and last variant. set_ancestral drops
         # variants, and a drop must not move the bounds of the source.
         self._mappable = ((int(self.site_pos[0]), int(self.site_pos[-1]))
                           if self.num_variants else (0, 0))
+
+    def _raise_if_ploidy_pad(self, block, dip_indices=None):
+        """Raise if ``block`` holds bio2zarr's ploidy-pad sentinel (-2): a
+        call padded out to this store's ploidy axis because the sample's
+        own ploidy there is shorter. One ``min()`` covers the common case
+        where nothing is wrong; only a hit pays for finding which
+        sample(s) -- named from this one chunk only, since streaming reads
+        one chunk at a time and a later one could hold more.
+        """
+        if self.ploidy != 2 or int(block.min()) > -2:
+            return
+        mask = (block == -2).any(axis=(0, 2))
+        mask = mask.get() if hasattr(mask, 'get') else mask
+        dips = np.where(mask)[0]
+        if dip_indices is not None:
+            dips = np.asarray(dip_indices)[dips]
+        names = (self._sample_ids if self._sample_ids
+                 else [f"diploid index {i}" for i in range(self.num_diploids)])
+        from ._warnings import _raise_mixed_ploidy_pad
+        _raise_mixed_ploidy_pad(names, dips, f"zarr store '{self.path}'",
+                                partial=True)
 
     def set_ancestral(self, tag, lowercase_known=True, already_polarized=False):
         """Polarize the source by the INFO tag ``tag``.
@@ -257,6 +283,7 @@ class ZarrGenotypeSource:
         gt = np.asarray(self._store["call_genotype"][zlo:zhi])
         if rows is not None:
             gt = gt[rows]
+        self._raise_if_ploidy_pad(gt)
         pos = self.site_pos[lo:hi].copy()
         return gt, pos
 
@@ -282,6 +309,7 @@ class ZarrGenotypeSource:
         gt = cg[zlo:zhi]
         if rows is not None:
             gt = gt[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(gt)
         pos = self.site_pos[lo:hi].copy()
         return gt, pos
 
@@ -366,6 +394,7 @@ class ZarrGenotypeSource:
         del slabs
         if rows is not None:
             block_gpu = block_gpu[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(block_gpu, dip_indices=unique_dips)
 
         # Final GPU fancy-index: for each requested hap_col, pick the
         # right (sample, copy) cell.
@@ -437,6 +466,7 @@ class ZarrGenotypeSource:
         del block_host
         if rows is not None:
             block_gpu = block_gpu[cp.asarray(rows)]
+        self._raise_if_ploidy_pad(block_gpu, dip_indices=unique_dips)
         gm_gpu = block_gpu[:, cp.asarray(inv, dtype=cp.int64),
                             cp.asarray(copy_idx, dtype=cp.int64)]
         del block_gpu
@@ -471,13 +501,7 @@ class ZarrGenotypeSource:
     def _resolve_pop_assignment(self, pop_assignment):
         from .zarr_io import normalize_pop_input
 
-        # Defer the sample_id lookup until we actually need it -- some
-        # test fixtures write minimal VCZ stores without a sample_id
-        # array, and a missing companion .pops.tsv should not need it.
-        if "sample_id" in self._store:
-            sample_ids = list(np.array(self._store["sample_id"]))
-        else:
-            sample_ids = []
+        sample_ids = self._sample_ids
         pop_map = normalize_pop_input(
             pop_assignment, zarr_path=self.path,
             sample_names=sample_ids,
