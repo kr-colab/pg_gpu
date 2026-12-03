@@ -654,9 +654,9 @@ Bug fixes
   entries of their per-site allele counts. The allele-cap filter uses the same index, so
   the kernels' input no longer needs a filtered copy either. Results do
   not change. A request with Garud's H next to other statistics, or the
-  per-window LD and distance statistics, still builds the filtered copy,
-  and so do ``mu_sfs``, ``daf_hist`` and
-  ``het_expected`` when the allele cap drops a site.
+  per-window LD and distance statistics, still builds the filtered copy.
+  After an allele cap, ``mu_sfs``, ``daf_hist`` and ``het_expected``
+  gather one block of kept sites at a time.
 * Under ``missing_data='exclude'``, with ``n_total_sites`` set and no
   chromosome bounds or mask, the fused engines and the two-population
   scatter engine took each window's share of ``n_total_sites`` over the
