@@ -267,16 +267,16 @@ def test_nsl_scores_in_blocks_equal_one_scan(chunk):
     hap[rng.random(hap.shape) < 0.03] = -1
     hap[:6, 40] = 2
     h = cp.asarray(hap).T
-    whole = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2)
-    split = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2, chunk=chunk)
+    whole = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2, False, chunk=200)
+    split = selection._nsl_scores(lambda lo, hi: h[lo:hi], 200, 24, 2, False, chunk=chunk)
     np.testing.assert_array_equal(cp.asnumpy(split), cp.asnumpy(whole))
 
 
 def test_nsl_exclude_in_small_blocks_matches_prefiltered(monkeypatch):
     # Under 'exclude' the complete sites are gathered a block at a time; the
     # scores equal nsl of a matrix that holds only those sites.
-    monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
-                        lambda n, memory_fraction=0.35: 7)
+    monkeypatch.setattr("pg_gpu._memutil.estimate_nsl_block_size",
+                        lambda *args, **kwargs: 7)
     rng = np.random.default_rng(6)
     hap = rng.integers(0, 2, (20, 150)).astype(np.int8)
     hap[rng.random(hap.shape) < 0.01] = -1

@@ -3093,7 +3093,6 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     if 'mean_nsl' in statistics:
         from . import selection as sel
-        from ._memutil import estimate_fused_chunk_size
         # nSL extends haplotypes across sites, so each score depends on the
         # whole region. The scan carries its state from one block of kept
         # sites to the next (selection._nsl_scores), so it equals one scan of
@@ -3105,11 +3104,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         hap_rows = sites.rows.haplotypes
         max_focal = (int(hap_rows.max(axis=0)[sites.columns()].max())
                      if n_total_var else 0)
-        # Without a keep index every block is a view, so one block will do.
         nsl_2d = sel._nsl_scores(
             lambda lo, hi: hap_rows[:, sites.columns(lo, hi)].T, n_total_var,
-            n_hap, max_focal,
-            chunk=None if sites.keep is None else estimate_fused_chunk_size(n_hap))
+            n_hap, max_focal, gathers=sites.keep is not None)
         results['mean_nsl'] = windows.mean(nsl_2d).get()
 
     if 'het_expected' in statistics:

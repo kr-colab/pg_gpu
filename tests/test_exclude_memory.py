@@ -57,6 +57,8 @@ def small_blocks(request, monkeypatch):
     monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
                         lambda n, memory_fraction=0.35: request.param)
     monkeypatch.setattr("pg_gpu.haplotype_matrix._ROW_BLOCK_BYTES", 2 ** 20)
+    monkeypatch.setattr("pg_gpu._memutil.estimate_nsl_block_size",
+                        lambda *args, **kwargs: request.param)
     return request.param
 
 
@@ -152,8 +154,8 @@ def test_mean_nsl_in_small_blocks_matches_prefiltered_include(monkeypatch, engin
     # Under 'exclude' and the allele cap, mean_nsl scans the kept sites a
     # block at a time; the scores equal one scan of a matrix that holds only
     # the kept sites.
-    monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
-                        lambda n, memory_fraction=0.35: 37)
+    monkeypatch.setattr("pg_gpu._memutil.estimate_nsl_block_size",
+                        lambda *args, **kwargs: 37)
     hap, pos = _data(2_000, seed=5)
     hap[45, 300] = 9            # over the kernels' allele capacity
     bins = np.arange(1, 20_002, 2_000, dtype=float)
@@ -167,6 +169,32 @@ def test_mean_nsl_in_small_blocks_matches_prefiltered_include(monkeypatch, engin
                  missing_data='include', **kw)
     np.testing.assert_allclose(got['mean_nsl'], ref['mean_nsl'],
                                rtol=1e-12, equal_nan=True)
+
+
+
+@pytest.mark.parametrize("gathers", [False, True], ids=["views", "gathered"])
+def test_nsl_block_fits_its_memory_budget(monkeypatch, gathers):
+    # With few haplotypes the scan's per-site buffers outweigh the int8
+    # block, so the block size must count them: over the full-length
+    # outputs, the scan holds no more than its share of free memory.
+    from functools import partial
+    from pg_gpu import _memutil, selection
+    free = 4_000_000
+    monkeypatch.setattr(_memutil, "estimate_nsl_block_size",
+                        partial(_memutil.estimate_nsl_block_size, free=free))
+    n_hap, n_var, max_focal = 20, 200_000, 2
+    rng = np.random.default_rng(7)
+    hap = cp.asarray(rng.integers(0, max_focal + 1, (n_hap, n_var)).astype(np.int8))
+    sites = cp.arange(n_var)
+    if gathers:
+        block = lambda lo, hi: hap[:, sites[lo:hi]].T  # noqa: E731
+    else:
+        block = lambda lo, hi: hap[:, lo:hi].T  # noqa: E731
+    cp.get_default_memory_pool().free_all_blocks()
+    with _PeakBytes() as hook:
+        selection._nsl_scores(block, n_var, n_hap, max_focal, gathers)
+    outputs = 8 * (1 + max_focal) * n_var
+    assert hook.peak - outputs < 0.35 * free * 1.25
 
 
 def test_site_has_missing_reads_population_rows_in_blocks(monkeypatch):

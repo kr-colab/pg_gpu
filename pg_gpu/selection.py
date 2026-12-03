@@ -354,21 +354,18 @@ def nsl(haplotype_matrix: HaplotypeMatrix,
     hap = matrix.haplotypes
     if missing_data == 'exclude':
         # The complete sites are gathered a block at a time, not copied.
-        from ._memutil import estimate_fused_chunk_size
         valid = cp.where(~matrix._site_has_missing())[0]
         if len(valid) == 0:
             return np.full(matrix.num_variants, np.nan)
         n_sites = len(valid)
         max_allele = int(hap.max(axis=0)[valid].max())
         block = lambda lo, hi: hap[:, valid[lo:hi]].T  # noqa: E731
-        chunk = estimate_fused_chunk_size(matrix.num_haplotypes)
     else:
         # pg_gpu's (n_haplotypes, n_variants) read as (n_variants,
         # n_haplotypes) views, with no copy.
         n_sites = matrix.num_variants
         max_allele = int(hap.max()) if n_sites else 0
         block = lambda lo, hi: hap[:, lo:hi].T  # noqa: E731
-        chunk = None
 
     # One log(nSL_a / nSL_0) column per derived allele a (one-vs-ancestral).
     # Biallelic data has a single derived allele and returns a 1-D array
@@ -376,7 +373,8 @@ def nsl(haplotype_matrix: HaplotypeMatrix,
     # allele at once -- the shared-suffix state never depends on the focal
     # choice, so separate per-allele passes would repeat the same
     # O(pairs x variants) traffic to change one comparison.
-    scores = _nsl_scores(block, n_sites, matrix.num_haplotypes, max_allele, chunk)
+    scores = _nsl_scores(block, n_sites, matrix.num_haplotypes, max_allele,
+                         gathers=missing_data == 'exclude')
 
     if max_allele <= 1:
         return scores[:, 0].get()
@@ -980,22 +978,27 @@ def _nsl01_scan_gpu(h, max_focal, ssl_state):
                    pair_j, pair_k, np.int32(n_pairs), np.int32(max_focal),
                    ssl_sum_00, ssl_sum_a, count_00, count_a, ssl_state))
 
-    nsl0 = cp.where(count_00 > 0, ssl_sum_00 / count_00, cp.nan)
-    nsl_a = cp.where(count_a > 0, ssl_sum_a / count_a, cp.nan)
+    # In place, so a block holds no more than its sums and counts.
+    nsl0 = cp.divide(ssl_sum_00, count_00, out=ssl_sum_00)
+    cp.copyto(nsl0, cp.nan, where=count_00 == 0)
+    nsl_a = cp.divide(ssl_sum_a, count_a, out=ssl_sum_a)
+    cp.copyto(nsl_a, cp.nan, where=count_a == 0)
 
     return nsl0, nsl_a.T
 
 
 
-def _nsl_scores(block, n_variants, n_haplotypes, max_focal, chunk=None):
+def _nsl_scores(block, n_variants, n_haplotypes, max_focal, gathers, chunk=None):
     """Unstandardized nSL scores, ``log(nSL_a / nSL_0)``, of every site.
 
     ``block(lo, hi)`` gives sites ``[lo, hi)`` as an int8 array of shape
-    ``(hi - lo, n_haplotypes)``, a view or a gathered copy. The forward scan
-    reads the blocks in order and the reverse scan in reverse order, each
-    carrying the per-pair state across blocks, so the scores equal one scan
-    of the whole region and no more than one block is held at a time. The
-    last forward block is the first reverse one, so it is read once.
+    ``(hi - lo, n_haplotypes)``: a gathered copy when ``gathers``, else a
+    view. The forward scan reads the blocks in order and the reverse scan in
+    reverse order, each carrying the per-pair state across blocks, so the
+    scores equal one scan of the whole region. Blocks are sized to free GPU
+    memory (``_memutil.estimate_nsl_block_size``) unless ``chunk`` is given,
+    and one is held at a time. The last forward block is the first reverse
+    one, so it is read once.
 
     Returns
     -------
@@ -1004,12 +1007,15 @@ def _nsl_scores(block, n_variants, n_haplotypes, max_focal, chunk=None):
     """
     if max_focal < 1:
         return cp.full((n_variants, 1), cp.nan)
-    chunk = n_variants if chunk is None else max(1, int(chunk))
+    nsl0 = cp.zeros(n_variants, dtype=cp.float64)
+    nsla = cp.zeros((n_variants, max_focal), dtype=cp.float64)
+    if chunk is None:
+        from ._memutil import estimate_nsl_block_size
+        chunk = estimate_nsl_block_size(n_haplotypes, max_focal, gathers)
+    chunk = max(1, int(chunk))
     bounds = [(lo, min(lo + chunk, n_variants))
               for lo in range(0, n_variants, chunk)]
     n_pairs = n_haplotypes * (n_haplotypes - 1) // 2
-    nsl0 = cp.zeros(n_variants, dtype=cp.float64)
-    nsla = cp.zeros((n_variants, max_focal), dtype=cp.float64)
     turn = None
     for order, step in ((bounds, 1), (bounds[::-1], -1)):
         state = cp.zeros(n_pairs, dtype=cp.int32)
@@ -1021,8 +1027,10 @@ def _nsl_scores(block, n_variants, n_haplotypes, max_focal, chunk=None):
             nsla[lo:hi] += sa[::step]
             if step == 1 and hi == n_variants:
                 turn = h
-            del h
-    return cp.log(nsla / nsl0[:, None])
+            del h, s0, sa
+    # In place: the scores are the one full-length array left.
+    cp.divide(nsla, nsl0[:, None], out=nsla)
+    return cp.log(nsla, out=nsla)
 
 def _nsl_scan_gpu(h):
     """Forward scan computing mean SSL across all pairs (for cross-pop stats).
