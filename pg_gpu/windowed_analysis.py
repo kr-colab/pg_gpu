@@ -1782,6 +1782,8 @@ def _windowed_per_population(haplotype_matrix, statistics, populations,
     statistic's own sites. Under 'exclude' it counts the sites that are
     complete in every named population; under 'include', every site.
     """
+    var_starts = dispatch.pop('var_starts')
+    var_stops = dispatch.pop('var_stops')
     def run(stats, pops):
         return _windowed_analysis(
             haplotype_matrix, statistics=stats, populations=pops,
@@ -1812,13 +1814,16 @@ def _windowed_per_population(haplotype_matrix, statistics, populations,
     # The rows were checked by position, so join them by position too.
     out = pd.concat([part.reset_index(drop=True) for part in parts], axis=1)
 
-    windows = _WindowAccumulator(
-        cp.asarray(haplotype_matrix.positions),
-        cp.asarray(out['start'].to_numpy(), dtype=cp.float64),
-        cp.asarray(out['end'].to_numpy(), dtype=cp.float64))
-    incomplete = (haplotype_matrix._site_has_missing(populations)
-                  if missing_data == 'exclude' else None)
-    out['n_variants'] = _window_site_counts(windows, incomplete).get().astype(int)
+    complete = ~haplotype_matrix._site_has_missing(populations) if missing_data == 'exclude' else None
+    keep, positions = _keep_indices_and_positions(complete, haplotype_matrix.positions)
+
+    w_args = ((positions,
+               cp.asarray(out['start'].to_numpy()),
+               cp.asarray(out['end'].to_numpy()))
+               if var_starts is None else (keep, var_starts, var_stops))
+
+    windows = _WindowAccumulator(*w_args)
+    out['n_variants'] = windows.counts().get().astype(int)
     return out
 
 
@@ -1966,7 +1971,7 @@ def _windowed_analysis(haplotype_matrix: HaplotypeMatrix,
             haplotype_matrix, statistics, populations, missing_data,
             window_size=window_size, step_size=step_size,
             span_normalize=span_normalize, chrom=chrom,
-            window_type=window_type, **kwargs)
+            window_type=window_type, var_starts=var_starts, var_stops=var_stops, **kwargs)
 
     # Pure single-pop request
     if requested <= _SCATTER_SINGLE_STATS and len(populations or []) <= 1:
@@ -3109,9 +3114,11 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         if sites.keep is None:
             garud_win_start, garud_win_stop = range_start, range_stop
         else:
-            # win_start/win_stop index sites.positions, a subset of
-            # sites.rows.positions with non-contiguous kept indices.
-            garud_windows = _WindowAccumulator(sites.rows.positions, ws_gpu, we_gpu)
+            # range_start/range_stop index sites.position, a subset of
+            # sites.rows.positions with non-contiguous kept indices, or
+            # keep, the kept variant indices.
+            gac_args = (None, var_starts, var_stops) if var_starts is not None else (sites.rows.positions, ws_gpu, we_gpu)
+            garud_windows = _WindowAccumulator(*gac_args)
             garud_win_start, garud_win_stop = garud_windows.start, garud_windows.stop
         # sites.rows/orig_missing_data, not sites.matrix/missing_data: Garud
         # judges completeness over its own population, not the rest of the
