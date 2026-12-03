@@ -13,7 +13,7 @@ from cupy.cuda import memory_hook
 
 from pg_gpu import HaplotypeMatrix
 from pg_gpu.windowed_analysis import (
-    windowed_analysis, windowed_statistics_fused,
+    _TWO_POP_STATS, windowed_analysis, windowed_statistics_fused,
     windowed_statistics_fused_chunked)
 
 POPS = {'a': list(range(0, 40)), 'b': list(range(40, 80))}
@@ -104,22 +104,39 @@ def test_exclude_with_allele_cap_matches_prefiltered_include(
         got = engine(_hm(hap, pos), bins, statistics=stats,
                      missing_data='exclude', **kw)
 
-    rows = slice(None)
-    if 'pop1' in kw:
-        rows = POPS['a'] + POPS['b']
-    elif 'population' in kw:
-        rows = POPS[kw['population']]
-    cap_rows = slice(None) if 'pop1' in kw else rows
-    keep = (~(hap[rows] < 0).any(axis=0)) & (hap[cap_rows].max(axis=0) < 8)
-    assert 0 < keep.sum() < hap.shape[1]
-    ref = engine(_hm(hap[:, keep], pos[keep]), bins, statistics=stats,
-                 missing_data='include', **kw)
-    for name, values in ref.items():
-        if name == 'chrom':
-            continue
-        np.testing.assert_allclose(np.asarray(got[name], dtype=float),
-                                   np.asarray(values, dtype=float),
-                                   rtol=1e-12, equal_nan=True, err_msg=name)
+    def prefiltered(statistics, rows, cap_rows, **ref_kw):
+        keep = (~(hap[rows] < 0).any(axis=0)) & (hap[cap_rows].max(axis=0) < 8)
+        assert 0 < keep.sum() < hap.shape[1]
+        return engine(_hm(hap[:, keep], pos[keep]), bins, statistics=statistics,
+                      missing_data='include', **ref_kw)
+
+    def check(ref, names):
+        for name in names:
+            np.testing.assert_allclose(np.asarray(got[name], dtype=float),
+                                       np.asarray(ref[name], dtype=float),
+                                       rtol=1e-12, equal_nan=True, err_msg=name)
+
+    if 'pop1' not in kw:
+        rows = POPS[kw['population']] if 'population' in kw else slice(None)
+        ref = prefiltered(stats, rows, rows, **kw)
+        check(ref, [name for name in ref if name != 'chrom'])
+        return
+
+    # A mixed request filters each group over its own rows: the
+    # single-population statistics over 'a', the pair over 'a' and 'b' (its
+    # cap over every row, which the pair kernels can read).
+    single = tuple(s for s in stats if s not in _TWO_POP_STATS)
+    pair = tuple(s for s in stats if s in _TWO_POP_STATS)
+    single_ref = prefiltered(single, POPS['a'], POPS['a'], population='a')
+    pair_ref = prefiltered(pair, POPS['a'] + POPS['b'], slice(None),
+                           pop1='a', pop2='b')
+    prefix = {'chrom', 'n_variants'}
+    check(single_ref, [name for name in single_ref if name not in prefix])
+    check(pair_ref, [name for name in pair_ref if name not in prefix])
+    # n_variants counts the sites complete in every named population.
+    complete = pos[~(hap[POPS['a'] + POPS['b']] < 0).any(axis=0)]
+    expected = np.diff(np.searchsorted(complete, bins, side='left'))
+    np.testing.assert_array_equal(got['n_variants'], expected)
 
 
 def test_site_has_missing_reads_population_rows_in_blocks(monkeypatch):

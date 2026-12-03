@@ -2607,12 +2607,10 @@ class _FusedSites:
     Two filters pick the sites. Under 'exclude', only sites with no missing
     call stay, and the engine's mode becomes 'include', because every row it
     reads is then complete. Completeness is judged over the rows the request
-    reads: both populations when a two-population statistic is requested, so
-    single-population statistics in the same request see only sites complete
-    in both (direct engine calls only; ``windowed_analysis`` never mixes
-    them); else the single population; else every row. Garud's H is an
-    exception even in a mixed request: it judges completeness over its own
-    rows alone, not the rest of the request's. A site's
+    reads: both populations when a two-population statistic is requested;
+    else the single population; else every row. A request that mixes the two
+    kinds gets one instance for each (``_fused_site_groups``). Garud's H
+    judges completeness over its own rows, not over the site set. A site's
     completeness does not depend on the window, so one filter equals
     dropping each window's incomplete sites. A Garud-only request stays
     under 'exclude': ``garud_h_windows`` skips incomplete columns itself.
@@ -2750,6 +2748,53 @@ class _FusedSites:
         return self._matrix
 
 
+def _fused_site_groups(haplotype_matrix, missing_data, statistics,
+                       population=None, pop1=None, pop2=None):
+    """``(sites, pair)``: the ``_FusedSites`` of the single-population
+    statistics and of the two-population kernels.
+
+    Each judges its filters over its own rows: completeness under 'exclude'
+    (a site counts for a statistic when the statistic's own rows have no
+    missing call there, as in the scalar functions) and the allele cap. So a
+    request that mixes the two kinds gets two site sets, the
+    single-population one over ``population`` and the pair's over ``pop1``
+    and ``pop2``, and neither kind changes with what else is requested.
+    Otherwise both are the same object.
+    """
+    stats = set(statistics)
+    pair_stats = stats & _TWO_POP_STATS
+    if pair_stats and stats - pair_stats:
+        return (_FusedSites(haplotype_matrix, missing_data, stats - pair_stats,
+                            population),
+                _FusedSites(haplotype_matrix, missing_data, pair_stats,
+                            None, pop1, pop2))
+    sites = _FusedSites(haplotype_matrix, missing_data, statistics,
+                        population, pop1, pop2)
+    return sites, sites
+
+
+def _pair_windows(haplotype_matrix, pair, statistics, results, populations,
+                  orig_missing_data, orig_positions, ws_gpu, we_gpu):
+    """Window ranges, rescale counts and emptied-window mask for the
+    two-population kernels on their own site set ``pair``.
+
+    Under 'exclude' it also sets ``results['n_variants']`` to the sites
+    complete in every named population, the rule ``windowed_analysis`` uses
+    when it splits a request.
+    """
+    windows = _WindowAccumulator(pair.positions, ws_gpu, we_gpu)
+    counts = _window_site_counts(windows, pair.incomplete()).get()
+    emptied = None
+    if orig_missing_data == 'exclude':
+        if set(statistics) & {'dxy', 'da'}:
+            emptied = _windows_emptied_by_exclude(orig_positions, windows,
+                                                  ws_gpu, we_gpu)
+        named = _WindowAccumulator(orig_positions, ws_gpu, we_gpu)
+        results['n_variants'] = _window_site_counts(
+            named, haplotype_matrix._site_has_missing(
+                [pop for pop in populations if pop is not None])).get().astype(int)
+    return windows, counts, emptied
+
 @_eager_only
 @_scan_entry
 def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
@@ -2798,9 +2843,13 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         column, in place of the matrix's mask; a bool array has element 0
         at position 1, as in scikit-allel.
     missing_data : {'include', 'exclude'}
-        'include' uses every site with the calls it has. 'exclude' keeps
-        only sites with no missing call in the rows the request reads (see
-        ``_FusedSites``), so ``n_variants`` counts those sites.
+        'include' uses every site with the calls it has. 'exclude' keeps,
+        for each statistic, only the sites with no missing call in its own
+        rows: ``population`` for a single-population statistic, ``pop1``
+        and ``pop2`` for a two-population one (see ``_FusedSites``). So a
+        statistic's value does not depend on what else the request holds.
+        ``n_variants`` counts the sites complete in every named population.
+        The allele cap is judged per group in the same way, in both modes.
     chrom : str or int, optional
         Chromosome label emitted in the ``chrom`` output column.
 
@@ -2831,8 +2880,11 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     # The sites to compute on: under 'exclude' the complete ones, less any
     # the kernels' allele capacity cannot count. Window ranges index these
     # kept sites. Only the statistics that read sites.matrix copy them.
-    sites = _sites if _sites is not None else _FusedSites(
-        haplotype_matrix, missing_data, statistics, population, pop1, pop2)
+    if _sites is not None:
+        sites = pair = _sites
+    else:
+        sites, pair = _fused_site_groups(
+            haplotype_matrix, missing_data, statistics, population, pop1, pop2)
     missing_data = sites.missing_data
     n_hap = sites.rows.haplotypes.shape[0]
     positions = sites.positions
@@ -2907,6 +2959,16 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     # two-pop stats via fused kernel
     if two_pop_requested:
+        # The pair's own sites; see _fused_site_groups.
+        if pair is sites:
+            p_windows, p_counts, p_emptied = windows, n_variants_raw, excluded_to_empty
+        else:
+            p_windows, p_counts, p_emptied = _pair_windows(
+                haplotype_matrix, pair, statistics, results,
+                [population, pop1, pop2], orig_missing_data,
+                orig_positions_gpu, ws_gpu, we_gpu)
+        p_win_start, p_win_stop = p_windows.start, p_windows.stop
+        p_n_var = int(pair.positions.shape[0])
         if 'fst_wc' in statistics:
             # The kernel pairs consecutive subset rows into individuals for
             # Weir-Cockerham; the gamete statistics take any row list.
@@ -2926,9 +2988,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         n1 = m1.haplotypes.shape[0]
         n2 = m2.haplotypes.shape[0]
         # The kept sites only, so the variant axis matches
-        # positions/win_start/win_stop/n_total_var.
-        hap1 = sites.transposed(m1.haplotypes)
-        hap2 = sites.transposed(m2.haplotypes)
+        # pair.positions/p_win_start/p_win_stop/p_n_var.
+        hap1 = pair.transposed(m1.haplotypes)
+        hap2 = pair.transposed(m2.haplotypes)
 
         out_fst_num = cp.zeros(n_windows, dtype=cp.float64)
         out_fst_den = cp.zeros(n_windows, dtype=cp.float64)
@@ -2946,9 +3008,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
         _fused_windowed_twopop_kernel(
             (grid,), (block,),
-            (hap1, hap2, win_start, win_stop,
+            (hap1, hap2, p_win_start, p_win_stop,
              np.int32(n1), np.int32(n2),
-             np.int32(n_total_var), np.int32(n_windows),
+             np.int32(p_n_var), np.int32(n_windows),
              np.int32(need_wc),
              out_fst_num, out_fst_den, out_dxy, out_pi1, out_pi2,
              out_wc_a, out_wc_abc, out_dxy_valid, out_da_valid))
@@ -2970,7 +3032,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         # count toward the span, reading as invariant rather than unmeasured.
         # dxy and da need their own count, since they use different site gates.
         if 'dxy' in statistics:
-            r = _missing_data_rescale(n_variants_raw, per_base, False,
+            r = _missing_data_rescale(p_counts, per_base, False,
                                       lambda: out_dxy_valid.get())
             vals = out_dxy * cp.asarray(r) if r is not None else out_dxy
             if per_base:
@@ -2983,7 +3045,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         if 'da' in statistics:
             # da's between term is fst's (both pops >= 2 calls), not dxy's.
             da_sum = out_fst_den - (out_pi1 + out_pi2) / 2.0
-            r = _missing_data_rescale(n_variants_raw, per_base, False,
+            r = _missing_data_rescale(p_counts, per_base, False,
                                       lambda: out_da_valid.get())
             if r is not None:
                 da_sum = da_sum * cp.asarray(r)
@@ -2994,10 +3056,10 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
             else:
                 results['da'] = da_sum.get()
 
-        if excluded_to_empty is not None:
+        if p_emptied is not None:
             for name in ('dxy', 'da'):
                 if name in results:
-                    results[name] = np.where(excluded_to_empty, np.nan, results[name])
+                    results[name] = np.where(p_emptied, np.nan, results[name])
 
     # Garud's H: exact per-window haplotype hashing, batched to GPU memory.
     if any(s in statistics for s in _FUSED_GARUD_STATS):
@@ -3256,7 +3318,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
     # The sites to compute on (see _FusedSites). Each chunk gathers its own
     # columns of the kept sites, so 'exclude' costs one chunk, not a copy of
     # the matrix.
-    sites = _FusedSites(
+    sites, pair = _fused_site_groups(
         haplotype_matrix, missing_data, statistics, population, pop1, pop2)
     missing_data = sites.missing_data
     hap_rows = sites.rows.haplotypes
@@ -3358,6 +3420,18 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
 
     # ── Two-pop stats via chunked fused kernel ───────────────────────────
     if two_pop_requested:
+        # The pair's own sites; see _fused_site_groups.
+        if pair is sites:
+            p_windows, p_counts, p_emptied = windows, n_variants_raw, excluded_to_empty
+        else:
+            p_windows, p_counts, p_emptied = _pair_windows(
+                haplotype_matrix, pair, statistics, results,
+                [population, pop1, pop2], orig_missing_data,
+                orig_positions_gpu, ws_gpu, we_gpu)
+        p_win_start, p_win_stop = p_windows.start, p_windows.stop
+        p_n_var = int(pair.positions.shape[0])
+        p_max_win = (int((p_win_stop - p_win_start).max().get())
+                     if n_windows > 0 else 0)
         # The population row numbers index the original matrix, but hap_rows
         # can be the single-population subset (the dispatcher passes
         # population=pop1 alongside pop1/pop2). CuPy fancy indexing does not
@@ -3400,7 +3474,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
         n2 = len(pop2_rows)
         # Chunk size based on the larger population
         twopop_chunk = estimate_fused_chunk_size(max(n1, n2))
-        twopop_chunk = max(twopop_chunk, max_win_variants + 1)
+        twopop_chunk = max(twopop_chunk, p_max_win + 1)
 
         acc_fst_num = cp.zeros(n_windows, dtype=cp.float64)
         acc_fst_den = cp.zeros(n_windows, dtype=cp.float64)
@@ -3412,20 +3486,20 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
         acc_dxy_valid = cp.zeros(n_windows, dtype=cp.float64)
         acc_da_valid = cp.zeros(n_windows, dtype=cp.float64)
 
-        for c_start in range(0, n_total_var, twopop_chunk):
-            c_end = min(c_start + twopop_chunk, n_total_var)
+        for c_start in range(0, p_n_var, twopop_chunk):
+            c_end = min(c_start + twopop_chunk, p_n_var)
 
-            overlap = (win_start < c_end) & (win_stop > c_start)
+            overlap = (p_win_start < c_end) & (p_win_stop > c_start)
             w_idx = cp.where(overlap)[0]
             if len(w_idx) == 0:
                 continue
 
-            clipped_start = cp.maximum(win_start[w_idx], c_start) - c_start
-            clipped_stop = cp.minimum(win_stop[w_idx], c_end) - c_start
+            clipped_start = cp.maximum(p_win_start[w_idx], c_start) - c_start
+            clipped_stop = cp.minimum(p_win_stop[w_idx], c_end) - c_start
             n_overlap = len(w_idx)
 
-            hap1_t = sites.transposed(orig_hap, c_start, c_end, pop1_rows)
-            hap2_t = sites.transposed(orig_hap, c_start, c_end, pop2_rows)
+            hap1_t = pair.transposed(orig_hap, c_start, c_end, pop1_rows)
+            hap2_t = pair.transposed(orig_hap, c_start, c_end, pop2_rows)
             n_chunk_var = c_end - c_start
 
             out_fst_num = cp.zeros(n_overlap, dtype=cp.float64)
@@ -3478,7 +3552,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
         # count toward the span, reading as invariant rather than unmeasured.
         # dxy and da need their own count, since they use different site gates.
         if 'dxy' in statistics:
-            r = _missing_data_rescale(n_variants_raw, per_base, False,
+            r = _missing_data_rescale(p_counts, per_base, False,
                                       lambda: acc_dxy_valid.get())
             vals = acc_dxy * cp.asarray(r) if r is not None else acc_dxy
             if per_base:
@@ -3491,7 +3565,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
         if 'da' in statistics:
             # da's between term is fst's (both pops >= 2 calls), not dxy's.
             da_sum = acc_fst_den - (acc_pi1 + acc_pi2) / 2.0
-            r = _missing_data_rescale(n_variants_raw, per_base, False,
+            r = _missing_data_rescale(p_counts, per_base, False,
                                       lambda: acc_da_valid.get())
             if r is not None:
                 da_sum = da_sum * cp.asarray(r)
@@ -3502,10 +3576,10 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             else:
                 results['da'] = da_sum.get()
 
-        if excluded_to_empty is not None:
+        if p_emptied is not None:
             for name in ('dxy', 'da'):
                 if name in results:
-                    results[name] = np.where(excluded_to_empty, np.nan, results[name])
+                    results[name] = np.where(p_emptied, np.nan, results[name])
 
     remaining = (set(statistics) & _FUSED_STATS) - _CHUNKED_OWN_STATS
     if remaining:
