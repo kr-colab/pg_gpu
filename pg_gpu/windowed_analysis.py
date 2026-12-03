@@ -2601,6 +2601,12 @@ def _window_site_counts(windows, incomplete=None):
     return base - (n_miss[windows.stop] - n_miss[windows.start])
 
 
+# Bytes a per-site function of the fused engines (allele counts, expected
+# heterozygosity) holds per kept site beyond the site's int8 calls: up to
+# _FUSED_MAX_ALLELES int64 counts, the valid count and float temporaries.
+_PER_SITE_FUNC_BYTES = 256
+
+
 class _FusedSites:
     """The sites and rows a fused engine computes on, with no filtered copy.
 
@@ -2651,6 +2657,7 @@ class _FusedSites:
             self.rows.transfer_to_gpu()
         self.missing_data = missing_data
         self._matrix = None
+        self._max_allele = None
 
         # garud_h_windows handles 'exclude' and any allele count itself.
         garud_only = stats <= set(_FUSED_GARUD_STATS)
@@ -2718,14 +2725,48 @@ class _FusedSites:
         (or a tuple of arrays with one row) per site and a site's value does
         not depend on the other sites. It runs on the unfiltered rows and
         the result is gathered, so the matrix is not copied. After an allele
-        cap it runs on the filtered matrix, because ``func`` may size its
-        work by the largest allele index."""
-        if self.capped or self.keep is None:
-            return func(self.matrix)
-        out = func(self.rows)
-        if isinstance(out, tuple):
-            return tuple(v[self.keep] for v in out)
-        return out[self.keep]
+        cap the rows still hold the dropped sites, and ``func`` may size its
+        work by the largest allele index, so it runs on blocks of the kept
+        sites instead and the results are joined. A ``func`` whose output
+        width follows the allele count must then fix that width (e.g.
+        ``allele_counts(..., n_alleles=)``) so the blocks line up."""
+        if self.keep is None:
+            return func(self.rows)
+        if not self.capped:
+            out = func(self.rows)
+            if isinstance(out, tuple):
+                return tuple(v[self.keep] for v in out)
+            return out[self.keep]
+        n_kept = int(self.keep.size)
+        if n_kept == 0:
+            return func(self.rows._keep_sites(self.keep))
+        step = self._per_site_block()
+        outs = [func(self.rows._keep_sites(self.keep[lo:lo + step]))
+                for lo in range(0, n_kept, step)]
+        if isinstance(outs[0], tuple):
+            return tuple(cp.concatenate(parts) for parts in zip(*outs))
+        return cp.concatenate(outs)
+
+    def _per_site_block(self):
+        """Kept sites per block of ``per_site`` after an allele cap: each
+        site holds its gathered int8 calls and the function's own per-site
+        tables (``_PER_SITE_FUNC_BYTES``)."""
+        from ._memutil import estimate_variant_chunk_size
+        return estimate_variant_chunk_size(
+            1, bytes_per_element=self.rows.num_haplotypes + _PER_SITE_FUNC_BYTES,
+            n_intermediates=1, memory_fraction=0.35)
+
+    @property
+    def max_allele(self):
+        """The largest allele index at a kept site (0 with none), from one
+        per-site reduction of the rows, not a copy of the kept sites."""
+        if self._max_allele is None:
+            if self.positions.size == 0:
+                self._max_allele = 0
+            else:
+                site_max = self.rows.haplotypes.max(axis=0)[self.columns()]
+                self._max_allele = max(int(site_max.max()), 0)
+        return self._max_allele
 
     def incomplete(self):
         """Per kept site, whether a row of ``rows`` has a missing call; None
@@ -3087,8 +3128,10 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     # so the windowed values equal the scalar over each window (include mode).
     if any(s in statistics for s in ('daf_hist', 'mu_sfs')):
         from ._memutil import allele_counts
+        # One allele width for every block per_site may run in.
+        n_alleles = sites.max_allele + 1
         ac_daf, nv_daf = sites.per_site(                    # (n_var, K), (n_var,)
-            lambda m: allele_counts(m.haplotypes))
+            lambda m: allele_counts(m.haplotypes, n_alleles=n_alleles))
         derived = ac_daf[:, 1:]                             # (n_var, K-1)
 
     if 'mean_nsl' in statistics:
