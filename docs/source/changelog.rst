@@ -1203,6 +1203,13 @@ Bug fixes
   GPU memory. With the default ``sigma_d2`` estimator no m x m matrix is
   built at all; the ``r2`` and ``rogers_huff`` matrices are still built
   whole. Results change only in the last bits of the sums.
+* ``dist_var``, ``dist_skew`` and ``dist_kurt`` built the whole matrix
+  of pairwise distances and five temporaries of its size, about 47 bytes
+  per pair of rows: 0.75 GB for 4000 haplotypes and about 4.7 GB for
+  10,000, in every window of a windowed scan. They now take the
+  distances a block of rows at a time, sized to free GPU memory, with a
+  second pass for the centered sums. Results change only in the last
+  bits of the sums.
 
 New warnings
 ~~~~~~~~~~~~

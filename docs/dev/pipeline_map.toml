@@ -2196,7 +2196,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "skips NaN pairs; with too few defined pairs (var 2, skew 3, kurt 4) NaN if some pair is NaN, else 0.0; every moment with enough pairs is exactly 0.0 when all distances are equal"
 parallel = ["windowed_analysis.windowed_statistics_fused"]
-notes = "The distance matrix stays on the device (distance_stats._diffs_matrix_gpu, which pairwise_diffs_haploid and pairwise_diffs_diploid also call). The reductions run over the whole symmetric matrix without its diagonal and are halved; the count, the sums of powers and the range come to the host in one copy. Equal distances are found by the range, not by a zero variance. The fused windowed loop calls this per window and leaves NaN only for a window with no variant."
+notes = "The distances stay on the device and come a block of rows at a time (distance_stats._pairwise_diffs_rows, rows per block from distance_stats._dist_rows_per_block), so no n x n matrix is held when the rows are many; one block is kept for the second pass when it fits. The reductions run over the rows of each pair both ways without the diagonal and are halved; the count, the sums of powers and the range come to the host in one copy. distance_stats._diffs_matrix_gpu, which pairwise_diffs_haploid and pairwise_diffs_diploid also call, builds the whole matrix from the same rows. Equal distances are found by the range, not by a zero variance. The fused windowed loop calls this per window and leaves NaN only for a window with no variant."
 
 [functions."distance_stats.dist_var"]
 # signature: (matrix, population, missing_data)
