@@ -2672,8 +2672,8 @@ class _FusedSites:
     Neither filter copies the matrix. ``keep`` holds the indices of the
     kept sites (None when every site stays), and each consumer gathers what
     it needs through it: a chunk of columns, a per-site array, the
-    transposed kernel input. So an engine under 'exclude' holds no more
-    than under 'include', unless a statistic reads ``matrix``.
+    transposed kernel input, a window's columns. So an engine under
+    'exclude' holds no more than under 'include'.
 
     Attributes
     ----------
@@ -2702,7 +2702,6 @@ class _FusedSites:
         if self.rows.device == 'CPU':
             self.rows.transfer_to_gpu()
         self.missing_data = missing_data
-        self._matrix = None
 
         # garud_h_windows handles 'exclude' and any allele count itself.
         garud_only = stats <= set(_FUSED_GARUD_STATS)
@@ -2812,17 +2811,6 @@ class _FusedSites:
             return None
         flags = column_has_missing(self.rows.haplotypes)
         return flags if self.keep is None else flags[self.keep]
-
-    @property
-    def matrix(self):
-        """``rows`` restricted to the kept sites. The first use copies the
-        kept sites. No statistic of the fused engines reads it: Garud's H,
-        nSL, the per-site statistics and the per-window LD and distance
-        blocks all gather what they need through ``keep``."""
-        if self._matrix is None:
-            self._matrix = (self.rows if self.keep is None
-                            else self.rows._keep_sites(self.keep))
-        return self._matrix
 
 
 def _fused_site_groups(haplotype_matrix, missing_data, statistics,
@@ -2974,7 +2962,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     # The sites to compute on: under 'exclude' the complete ones, less any
     # the kernels' allele capacity cannot count. Window ranges index these
-    # kept sites. Only the statistics that read sites.matrix copy them.
+    # kept sites; each statistic gathers what it needs through the keep index.
     if _sites is not None:
         sites = pair = _sites
     else:
@@ -3173,9 +3161,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
             gac_args = (None, var_starts, var_stops) if var_starts is not None else (sites.rows.positions, ws_gpu, we_gpu)
             garud_windows = _WindowAccumulator(*gac_args)
             garud_win_start, garud_win_stop = garud_windows.start, garud_windows.stop
-        # sites.rows/orig_missing_data, not sites.matrix/missing_data: Garud
-        # judges completeness over its own population, not the rest of the
-        # request's.
+        # sites.rows/orig_missing_data, not the kept sites/missing_data:
+        # Garud judges completeness over its own population, not the rest of
+        # the request's.
         _compute_fused_garud_h(sites.rows, garud_win_start, garud_win_stop,
                                statistics, results, missing_data=orig_missing_data)
 
