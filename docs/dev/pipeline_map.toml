@@ -1778,7 +1778,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "NaN when fewer than two segregating sites or no defined pair"
 parallel = ["ld_statistics._zns_from_precomputed", "windowed_analysis.windowed_statistics_fused"]
-notes = "HaplotypeMatrix 'r2'/'sigma_d2' use the tiled path; 'rogers_huff' and GenotypeMatrix use _r2_matrix_diploid."
+notes = "HaplotypeMatrix 'r2'/'sigma_d2' use the tiled path (ld_statistics._zns_tiled). 'rogers_huff' and GenotypeMatrix sum dosage r^2 tiles (ld_statistics._tile_r2_diploid through _r2_tiles and _upper_tile_marginals), with no m x m matrix; ld_statistics._r2_matrix_diploid is the one-tile case and gives the same values."
 
 [functions."ld_statistics.omega"]
 # signature: (r2_matrix_or_matrix, missing_data, estimator)
@@ -1789,7 +1789,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "NaN when fewer than five sites have a defined r^2, or no partition has a positive cross-partition LD sum"
 parallel = ["ld_statistics._tile_sigma_d2"]
-notes = "ld_statistics._omega_from_tiles takes every block sum from per-site row and column sums over r^2 tiles, so it holds one tile (ld_statistics._omega_tile_size, from free memory), not an m x m matrix. The sigma_d2 tiles come straight from ld_statistics._tile_sigma_d2, the pair rule that zns uses; the r2 and rogers_huff matrices (ld_statistics._resolve_r2_matrix) are built whole and read in tiles. A site with no defined pair is dropped after the sums."
+notes = "ld_statistics._omega_from_tiles takes every block sum from per-site row and column sums over r^2 tiles, so it holds one tile (ld_statistics._ld_tile_size, from free memory), not an m x m matrix. The sigma_d2 tiles come straight from ld_statistics._tile_sigma_d2, the pair rule that zns uses; the rogers_huff and GenotypeMatrix tiles from ld_statistics._tile_r2_diploid (ld_statistics._r2_tiles); the naive r2 matrix of a HaplotypeMatrix (ld_statistics._resolve_r2_matrix) is built whole and read in tiles. A site with no defined pair is dropped after the sums."
 
 [functions."ld_statistics.mu_ld"]
 # signature: (haplotype_matrix, missing_data)

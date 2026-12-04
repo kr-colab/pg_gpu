@@ -1200,9 +1200,13 @@ Bug fixes
   120 bytes per pair of sites: about 1.8 GB for a window of 4000 sites
   and 46 GB for 20,000. Every block sum it needs comes from per-site row
   and column sums, so it now reads r^2 a tile at a time, sized to free
-  GPU memory. With the default ``sigma_d2`` estimator no m x m matrix is
-  built at all; the ``r2`` and ``rogers_huff`` matrices are still built
-  whole. Results change only in the last bits of the sums.
+  GPU memory. With the ``sigma_d2`` estimator (the default for a
+  ``HaplotypeMatrix``) and the ``rogers_huff`` estimator (the default
+  for a ``GenotypeMatrix``) no m x m matrix is built at all; the naive
+  ``r2`` matrix of a ``HaplotypeMatrix`` is still built whole. ``zns``
+  with ``rogers_huff`` or a ``GenotypeMatrix`` built its dosage r^2
+  matrix too, and now also reads it a tile at a time. Results change
+  only in the last bits of the sums.
 * ``dist_var``, ``dist_skew`` and ``dist_kurt`` built the whole matrix
   of pairwise distances and five temporaries of its size, about 47 bytes
   per pair of rows: 0.75 GB for 4000 haplotypes and about 4.7 GB for

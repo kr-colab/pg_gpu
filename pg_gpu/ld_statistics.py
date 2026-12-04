@@ -662,6 +662,15 @@ def _zns_from_precomputed(hap_clean, valid_mask, col_start, col_end,
     return total / n_pairs if n_pairs > 0 else float('nan')
 
 
+
+def _rogers_huff_genotypes(biallelic_hm):
+    """The GenotypeMatrix of a biallelic HaplotypeMatrix for Rogers-Huff r,
+    a diploid dosage correlation. These statistics read no populations, so
+    the sample sets are dropped rather than converted with a warning."""
+    from .genotype_matrix import GenotypeMatrix
+    biallelic_hm._sample_sets = None
+    return GenotypeMatrix.from_haplotype_matrix(biallelic_hm)
+
 @_phase_dependent
 def zns(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     """Kelly's ZnS: mean pairwise r-squared across all SNP pairs.
@@ -725,25 +734,19 @@ def zns(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
                            "a GenotypeMatrix for an unphased alternative")
             # Tiled path: O(B²) memory instead of O(m²).
             return _zns_biallelic(biallelic, missing_data, estimator)
-        # Rogers-Huff r is a diploid dosage correlation, so take the genotype
-        # path. These statistics read no populations, so drop the sample sets
-        # rather than convert-and-warn about them.
-        from .genotype_matrix import GenotypeMatrix
-        biallelic._sample_sets = None
-        r2_matrix_or_matrix = GenotypeMatrix.from_haplotype_matrix(biallelic)
+        r2_matrix_or_matrix = _rogers_huff_genotypes(biallelic)
 
-    r2_matrix = _resolve_r2_matrix(r2_matrix_or_matrix, missing_data)
-    # Undefined sites carry NaN rows; nansum skips them without a
-    # compacting copy.
-    finite = ~cp.isnan(r2_matrix)
-    cp.fill_diagonal(finite, False)
-    # Count the defined pairs, not m * (m - 1): a scattered undefined pair
-    # (both sites otherwise fine) must leave the denominator too.
-    n_pairs = int(finite.sum())
+    # One tile at a time, never an m x m matrix for a GenotypeMatrix. Count
+    # the defined pairs, not m * (m - 1): a scattered undefined pair (both
+    # sites otherwise fine) must leave the denominator too.
+    tile, m = _r2_tiles(r2_matrix_or_matrix, missing_data)
+    if m < 2:
+        return float('nan')
+    row_sum, _, row_cnt, _ = _upper_tile_marginals(tile, m)
+    n_pairs = int(row_cnt.sum())
     if n_pairs == 0:
         return float('nan')
-    total = cp.nansum(r2_matrix) - cp.nansum(cp.diag(r2_matrix))
-    return float((total / n_pairs).get())
+    return float((row_sum.sum() / n_pairs).get())
 
 
 def _zns_biallelic(hm, missing_data='include', estimator='auto'):
@@ -823,13 +826,7 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
         r2_matrix_or_matrix = r2_matrix_or_matrix.restrict_to_biallelic(
             warn_context="omega")
         if estimator == 'rogers_huff':
-            # Rogers-Huff r is a diploid dosage correlation, so take the
-            # genotype path; populations are unused, so drop the sample sets
-            # rather than convert-and-warn about them.
-            from .genotype_matrix import GenotypeMatrix
-            r2_matrix_or_matrix._sample_sets = None
-            r2_matrix_or_matrix = GenotypeMatrix.from_haplotype_matrix(
-                r2_matrix_or_matrix)
+            r2_matrix_or_matrix = _rogers_huff_genotypes(r2_matrix_or_matrix)
 
     if estimator == 'sigma_d2':
         # Built tile by tile from the 0/1 arrays, never as an m x m matrix.
@@ -840,48 +837,69 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
             return _tile_sigma_d2(hap_clean[:, i0:i1], valid_mask[:, i0:i1],
                                   hap_clean[:, j0:j1], valid_mask[:, j0:j1])
     else:
-        r2_matrix = _resolve_r2_matrix(r2_matrix_or_matrix, missing_data)
-        m = r2_matrix.shape[0]
-
-        def tile(i0, i1, j0, j1):
-            block = r2_matrix[i0:i1, j0:j1]
-            defined = ~cp.isnan(block)
-            return cp.where(defined, block, 0.0), defined
+        tile, m = _r2_tiles(r2_matrix_or_matrix, missing_data)
     return _omega_from_tiles(tile, m)
 
 
-# Bytes the omega tile loop holds per pair of a tile: the sigma_d2 tile's
-# haplotype-pattern counts and products, its value and valid arrays, and the
-# masked copies the marginal sums reduce.
-_OMEGA_BYTES_PER_PAIR = 160
+# Bytes an LD tile loop holds per pair of a tile: the sigma_d2 tile's
+# haplotype-pattern counts and products (the largest of the tile builders),
+# its value and defined arrays, and the masked copies the sums reduce.
+_LD_BYTES_PER_PAIR = 160
 
 
-def _omega_tile_size(memory_fraction=0.25):
-    """Sites per side of one omega tile, from free GPU memory."""
+def _ld_tile_size(memory_fraction=0.25):
+    """Sites per side of one LD tile, from free GPU memory."""
     import math
     from ._memutil import estimate_variant_chunk_size
-    pairs = estimate_variant_chunk_size(1, bytes_per_element=_OMEGA_BYTES_PER_PAIR,
+    pairs = estimate_variant_chunk_size(1, bytes_per_element=_LD_BYTES_PER_PAIR,
                                         n_intermediates=1, memory_fraction=memory_fraction)
     return max(64, math.isqrt(pairs))
 
 
-def _omega_from_tiles(tile, m, tile_size=None):
-    """Kim and Nielsen's omega from r^2 tiles of ``m`` sites.
+def _defined_tile(block):
+    """``(values, defined)`` of an r^2 block that marks undefined pairs NaN;
+    an undefined value becomes 0 so that sums skip it."""
+    defined = ~cp.isnan(block)
+    return cp.where(defined, block, 0.0), defined
+
+
+def _r2_tiles(r2_matrix_or_matrix, missing_data='include'):
+    """``(tile, m)``: the r^2 tiles of the sites and their count.
+
+    A GenotypeMatrix gives its tiles from the dosage columns
+    (``_tile_r2_diploid``), so no m x m matrix is built. A HaplotypeMatrix
+    (naive r^2) and an r^2 array are read from their whole matrix.
+    """
+    from .genotype_matrix import GenotypeMatrix
+    if isinstance(r2_matrix_or_matrix, GenotypeMatrix):
+        geno = _diploid_calls(r2_matrix_or_matrix, missing_data)
+        if geno is None:
+            return None, 0
+        dosage, valid = _dosage_valid(geno)
+
+        def tile(i0, i1, j0, j1):
+            if (i0, i1) == (j0, j1):
+                return _defined_tile(_tile_r2_diploid(dosage[:, i0:i1], valid[:, i0:i1]))
+            return _defined_tile(_tile_r2_diploid(
+                dosage[:, i0:i1], valid[:, i0:i1], dosage[:, j0:j1], valid[:, j0:j1]))
+        return tile, geno.shape[1]
+    r2_matrix = _resolve_r2_matrix(r2_matrix_or_matrix, missing_data)
+
+    def tile(i0, i1, j0, j1):
+        return _defined_tile(r2_matrix[i0:i1, j0:j1])
+    return tile, r2_matrix.shape[0]
+
+
+def _upper_tile_marginals(tile, m, tile_size=None):
+    """Per-site sums over the pairs ``i < j`` of ``m`` sites, one tile at a
+    time: each site's value sum and defined-pair count against later sites
+    (its row) and against earlier sites (its column).
 
     ``tile(i0, i1, j0, j1)`` gives the values of sites ``[i0, i1)`` against
     ``[j0, j1)`` and which pairs are defined (an undefined value is 0).
-    Every block mean the split points need comes from four per-site sums
-    over the pairs ``i < j``: each site's r^2 sum and defined-pair count
-    against later sites (its row) and against earlier sites (its column).
-    For a split at ``l``, the left block is the prefix of the column sums
-    to ``l``, left plus cross is the prefix of the row sums, and the right
-    block is the rest. So no m x m array is kept, only one tile at a time.
-    A site with no defined pair, which the matrix form drops, adds 0 to
-    every sum, so it is dropped from the sums after the loop.
+    Returns ``(row_sum, col_sum, row_cnt, col_cnt)``.
     """
-    if m < 2:
-        return float('nan')
-    step = min(m, tile_size or _omega_tile_size())
+    step = min(m, tile_size or _ld_tile_size())
     row_sum = cp.zeros(m, dtype=cp.float64)
     col_sum = cp.zeros(m, dtype=cp.float64)
     row_cnt = cp.zeros(m, dtype=cp.int64)
@@ -901,6 +919,22 @@ def _omega_from_tiles(tile, m, tile_size=None):
             row_cnt[i0:i1] += defined.sum(axis=1)
             col_cnt[j0:j1] += defined.sum(axis=0)
             del values, defined
+    return row_sum, col_sum, row_cnt, col_cnt
+
+
+def _omega_from_tiles(tile, m, tile_size=None):
+    """Kim and Nielsen's omega from r^2 tiles of ``m`` sites.
+
+    Every block mean the split points need comes from the per-site sums of
+    ``_upper_tile_marginals``. For a split at ``l``, the left block is the
+    prefix of the column sums to ``l``, left plus cross is the prefix of the
+    row sums, and the right block is the rest. So no m x m array is kept,
+    only one tile at a time. A site with no defined pair, which the matrix
+    form drops, adds 0 to every sum, so it is dropped after the loop.
+    """
+    if m < 2:
+        return float('nan')
+    row_sum, col_sum, row_cnt, col_cnt = _upper_tile_marginals(tile, m, tile_size)
 
     keep = cp.where(row_cnt + col_cnt > 0)[0]
     m = int(keep.size)
@@ -1006,48 +1040,25 @@ def mu_ld(haplotype_matrix, missing_data='include'):
 
 
 def _resolve_r2_matrix(r2_matrix_or_matrix, missing_data='include'):
-    """Convert a matrix object to an r2 matrix, or pass through raw arrays.
-
-    Sites with no defined r^2 never reach the reducers; see the branch
-    comment below. Matches the diploSHIC/allel convention for ZnS/Omega.
+    """The naive r^2 matrix of a HaplotypeMatrix, or a raw r^2 array as a
+    CuPy float64 array. A GenotypeMatrix takes its tiles from ``_r2_tiles``.
+    Matches the diploSHIC/allel convention for ZnS/Omega.
     """
     from .haplotype_matrix import HaplotypeMatrix
-    from .genotype_matrix import GenotypeMatrix
 
-    if isinstance(r2_matrix_or_matrix, (GenotypeMatrix, HaplotypeMatrix)):
+    if isinstance(r2_matrix_or_matrix, HaplotypeMatrix):
         mat = r2_matrix_or_matrix
-        if hasattr(mat, 'device') and mat.device == 'CPU':
+        if mat.device == 'CPU':
             mat.transfer_to_gpu()
-
-        # Filter missing data sites
         if missing_data == 'exclude':
-            hap = mat.haplotypes if isinstance(mat, HaplotypeMatrix) else mat.genotypes
-            missing_per_var = cp.sum(hap < 0, axis=0)
-            valid = cp.where(missing_per_var == 0)[0]
-            if isinstance(mat, HaplotypeMatrix):
-                mat = mat.get_subset(valid)
-            elif valid.size == 0:
-                # The GenotypeMatrix constructor rejects an empty array, so
-                # short-circuit with an empty (0, 0) matrix: no pair.
-                return cp.zeros((0, 0), dtype=cp.float64)
-            else:
-                geno = mat.genotypes[:, valid]
-                pos = mat.positions[valid]
-                from .genotype_matrix import GenotypeMatrix as GM
-                mat = GM(geno, pos)
-
-        # Haplotypes: drop non-segregating sites here. Diploids cannot use
-        # the same test -- an all-heterozygous site segregates but has
-        # constant dosage -- so _r2_matrix_diploid NaN-marks zero-variance
-        # rows and the reducers skip their undefined pairs.
-        if isinstance(mat, HaplotypeMatrix):
-            return mat.restrict_to_segregating().pairwise_r2().astype(cp.float64)
-        else:
-            return _r2_matrix_diploid(mat)
-    else:
-        if not isinstance(r2_matrix_or_matrix, cp.ndarray):
-            return cp.asarray(r2_matrix_or_matrix, dtype=cp.float64)
-        return r2_matrix_or_matrix
+            hap = mat.haplotypes
+            mat = mat.get_subset(cp.where(cp.sum(hap < 0, axis=0) == 0)[0])
+        # Non-segregating sites have no defined r^2, so they never reach the
+        # reducers.
+        return mat.restrict_to_segregating().pairwise_r2().astype(cp.float64)
+    if not isinstance(r2_matrix_or_matrix, cp.ndarray):
+        return cp.asarray(r2_matrix_or_matrix, dtype=cp.float64)
+    return r2_matrix_or_matrix
 
 
 def _r2_matrix_diploid(genotype_matrix):
@@ -1069,45 +1080,72 @@ def _r2_matrix_diploid(genotype_matrix):
         other site); diagonal 0.
     """
     from .genotype_matrix import GenotypeMatrix
+    geno = (_diploid_calls(genotype_matrix)
+            if isinstance(genotype_matrix, GenotypeMatrix)
+            else cp.asarray(genotype_matrix))
+    r2 = _tile_r2_diploid(*_dosage_valid(geno))
+    cp.fill_diagonal(r2, 0.0)
+    return r2
 
-    if isinstance(genotype_matrix, GenotypeMatrix):
-        if genotype_matrix.device == 'CPU':
-            genotype_matrix.transfer_to_gpu()
-        geno = genotype_matrix.genotypes
-    else:
-        geno = genotype_matrix
 
-    if not isinstance(geno, cp.ndarray):
-        geno = cp.asarray(geno)
+def _dosage_valid(geno):
+    """``(dosage, valid)``: 0/1/2 calls with missing set to 0, and the
+    valid mask, both float64."""
+    return (cp.where(geno >= 0, geno, 0).astype(cp.float64),
+            (geno >= 0).astype(cp.float64))
 
-    valid_mask = (geno >= 0).astype(cp.float64)
-    geno_clean = cp.where(geno >= 0, geno, 0).astype(cp.float64)
 
+def _diploid_calls(genotype_matrix, missing_data='include'):
+    """The 0/1/2 calls of ``genotype_matrix`` on the GPU, the complete sites
+    only under 'exclude'; None when 'exclude' leaves no site."""
+    if genotype_matrix.device == 'CPU':
+        genotype_matrix.transfer_to_gpu()
+    geno = genotype_matrix.genotypes
+    if missing_data == 'exclude':
+        complete = cp.where(cp.sum(geno < 0, axis=0) == 0)[0]
+        if complete.size == 0:
+            return None
+        geno = geno[:, complete]
+    return geno
+
+
+def _tile_r2_diploid(g_i, v_i, g_j=None, v_j=None):
+    """Pairwise-complete dosage r^2 of sites ``i`` against sites ``j``.
+
+    ``g`` holds 0/1/2 dosages with missing set to 0 and ``v`` the valid
+    mask, both float64 of shape (n_samples, sites). Every count and sum is
+    a sum of small whole numbers, exact in float64, so a tile gives the same
+    values as those pairs of the whole matrix. A pair where either site has
+    no dosage variance over their jointly called samples is NaN. Without
+    ``g_j``/``v_j`` the sites are compared with themselves, and the ``j``
+    sums are the transposes of the ``i`` sums.
+    """
+    same = g_j is None
+    if same:
+        g_j, v_j = g_i, v_i
     # Pairwise-complete correlation, as raw sums (r2 = cov^2/(var_i*var_j)
     # needs no re-normalizing, since n cancels once both are scaled by it).
-    joint_n = valid_mask.T @ valid_mask
-    sum_i = geno_clean.T @ valid_mask
-    sum_j = sum_i.T  # free transpose, as in _pairwise_ld_core
-    joint_11 = geno_clean.T @ geno_clean
-    ss_i = (geno_clean ** 2).T @ valid_mask
-
+    joint_n = v_i.T @ v_j
+    sum_i = g_i.T @ v_j
+    sum_j = sum_i.T if same else v_i.T @ g_j
+    cov = g_i.T @ g_j
+    var_i = (g_i ** 2).T @ v_j
     # Clamp joint_n in place before dividing: numerator is provably 0
     # wherever joint_n is 0, so the clamped divide gives exact 0 there too.
     cp.maximum(joint_n, 1.0, out=joint_n)
-    joint_11 -= (sum_i * sum_j) / joint_n  # now holds cov
-    ss_i -= (sum_i * sum_i) / joint_n  # now holds var_i
-    cov = joint_11
-    var_i = ss_i
-    var_j = var_i.T
-
-    # Variances are non-negative, so this is denom <= 0 without an (m, m) denom array.
+    cov -= (sum_i * sum_j) / joint_n
+    var_i -= (sum_i * sum_i) / joint_n
+    if same:
+        var_j = var_i.T
+    else:
+        var_j = v_i.T @ (g_j ** 2)
+        var_j -= (sum_j * sum_j) / joint_n
+    # Variances are non-negative, so this is denom <= 0.
     undefined = (var_i <= 0) | (var_j <= 0)
-    cov *= cov  # now holds cov^2
+    cov *= cov
     cov /= var_i
-    cov /= var_j  # now holds r2 = cov^2 / (var_i * var_j)
+    cov /= var_j
     cov[undefined] = cp.nan
-    cp.fill_diagonal(cov, 0.0)
-
     return cov
 
 
