@@ -2815,22 +2815,38 @@ def _fused_site_groups(haplotype_matrix, missing_data, statistics,
 
 
 def _pair_windows(haplotype_matrix, pair, statistics, results, populations,
-                  orig_missing_data, orig_positions, ws_gpu, we_gpu):
+                  orig_missing_data, orig_positions, ws_gpu, we_gpu,
+                  var_starts=None, var_stops=None):
     """Window ranges, rescale counts and emptied-window mask for the
     two-population kernels on their own site set ``pair``.
+
+    Each window's membership is found the same way the single-population path
+    finds it: from the variant-index ranges for snp windows (remapped onto the
+    pair's kept sites), from the bp bounds otherwise -- so a two-population
+    statistic does not change when single-population ones join the request.
 
     Under 'exclude' it also sets ``results['n_variants']`` to the sites
     complete in every named population, the rule ``windowed_analysis`` uses
     when it splits a request.
     """
-    windows = _WindowAccumulator(pair.positions, ws_gpu, we_gpu)
+    if var_starts is not None:
+        windows = _WindowAccumulator(pair.keep, var_starts, var_stops)
+    else:
+        windows = _WindowAccumulator(pair.positions, ws_gpu, we_gpu)
     counts = _window_site_counts(windows, pair.incomplete()).get()
     emptied = None
     if orig_missing_data == 'exclude':
         if set(statistics) & {'dxy', 'da'}:
             emptied = _windows_emptied_by_exclude(orig_positions, windows,
-                                                  ws_gpu, we_gpu)
-        named = _WindowAccumulator(orig_positions, ws_gpu, we_gpu)
+                                                  ws_gpu, we_gpu,
+                                                  var_starts=var_starts,
+                                                  var_stops=var_stops)
+        # n_variants counts the sites complete in every named population over
+        # the unfiltered sites, ignoring the allele cap: snp windows index
+        # those sites directly (reference None), bp windows locate them by bp.
+        named = (_WindowAccumulator(None, var_starts, var_stops)
+                 if var_starts is not None
+                 else _WindowAccumulator(orig_positions, ws_gpu, we_gpu))
         results['n_variants'] = _window_site_counts(
             named, haplotype_matrix._site_has_missing(
                 [pop for pop in populations if pop is not None])).get().astype(int)
@@ -3014,7 +3030,8 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
             p_windows, p_counts, p_emptied = _pair_windows(
                 haplotype_matrix, pair, statistics, results,
                 [population, pop1, pop2], orig_missing_data,
-                orig_positions_gpu, ws_gpu, we_gpu)
+                orig_positions_gpu, ws_gpu, we_gpu,
+                var_starts=var_starts, var_stops=var_stops)
         p_win_start, p_win_stop = p_windows.start, p_windows.stop
         p_n_var = int(pair.positions.shape[0])
         if 'fst_wc' in statistics:
@@ -3486,7 +3503,8 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             p_windows, p_counts, p_emptied = _pair_windows(
                 haplotype_matrix, pair, statistics, results,
                 [population, pop1, pop2], orig_missing_data,
-                orig_positions_gpu, ws_gpu, we_gpu)
+                orig_positions_gpu, ws_gpu, we_gpu,
+                var_starts=var_starts, var_stops=var_stops)
         p_win_start, p_win_stop = p_windows.start, p_windows.stop
         p_n_var = int(pair.positions.shape[0])
         p_max_win = (int((p_win_stop - p_win_start).max().get())
