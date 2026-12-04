@@ -28,12 +28,11 @@ def _upper_triangle(mat):
 _DIST_BYTES_PER_ENTRY = 64
 
 
-def _dist_rows_per_block(n_rows, memory_fraction=0.3, free=None):
+def _dist_rows_per_block(n_rows):
     """Rows of the distance matrix ``dist_moments`` takes per block."""
-    if free is None:
-        free = cp.cuda.Device().mem_info[0]
-    per_row = max(n_rows, 1) * _DIST_BYTES_PER_ENTRY
-    return max(1, int(free * memory_fraction) // per_row)
+    from ._memutil import estimate_indiv_block_size
+    return estimate_indiv_block_size(max(n_rows, 1), bytes_per_element=_DIST_BYTES_PER_ENTRY,
+                                     n_intermediates=1, memory_fraction=0.3)
 
 
 def _diffs_matrix_gpu(matrix, kind, population, missing_data):
@@ -257,7 +256,7 @@ def dist_moments(matrix, population=None, missing_data='include'):
     # (j, i); the reductions run over both and skip the diagonal, and the
     # count and the sums are halved below. The centered sums need the mean,
     # so a second pass recomputes the blocks; one block is kept instead.
-    step = min(max(n_rows, 1), _dist_rows_per_block(n_rows))
+    step = _dist_rows_per_block(n_rows)
     bounds = [(r0, min(r0 + step, n_rows)) for r0 in range(0, n_rows, step)] or [(0, 0)]
 
     def block(r0, r1):
@@ -267,12 +266,14 @@ def dist_moments(matrix, population=None, missing_data='include'):
         return diffs
 
     kept = block(*bounds[0]) if len(bounds) == 1 else None
+
+    def blocks():
+        return [kept] if kept is not None else (block(r0, r1) for r0, r1 in bounds)
     count = cp.zeros((), dtype=cp.int64)
     total = cp.zeros((), dtype=cp.float64)
     low = cp.full((), cp.inf)
     high = cp.full((), -cp.inf)
-    for r0, r1 in bounds:
-        diffs = kept if kept is not None else block(r0, r1)
+    for diffs in blocks():
         defined = cp.isfinite(diffs)
         count += defined.sum()
         total += cp.where(defined, diffs, 0.0).sum()
@@ -284,8 +285,7 @@ def dist_moments(matrix, population=None, missing_data='include'):
     sum_c2 = cp.zeros((), dtype=cp.float64)
     sum_c3 = cp.zeros((), dtype=cp.float64)
     sum_c4 = cp.zeros((), dtype=cp.float64)
-    for r0, r1 in bounds:
-        diffs = kept if kept is not None else block(r0, r1)
+    for diffs in blocks():
         centered = cp.where(cp.isfinite(diffs), diffs - mean, 0.0)
         c2 = centered * centered
         sum_c2 += c2.sum()

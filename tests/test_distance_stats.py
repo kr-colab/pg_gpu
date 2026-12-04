@@ -116,7 +116,6 @@ def test_distance_functions_reject_the_other_matrix_class(function):
         function(_random_matrix(wrong, 6, 0.0, seed=0))
 
 
-
 def _block_case(seed, genotype):
     rng = np.random.default_rng(seed)
     # A third allele for haplotypes; GenotypeMatrix keeps biallelic sites.
@@ -150,23 +149,8 @@ def test_dist_moments_hold_one_block_of_rows(monkeypatch):
     # With blocks of 200 rows, 4000 haplotypes must not hold an n x n matrix.
     import warnings
     import cupy as cp
-    from cupy.cuda import memory_hook
+    from .conftest import PeakBytes
     from pg_gpu import distance_stats as ds
-
-    class _Peak(memory_hook.MemoryHook):
-        name = "dist-peak"
-
-        def __init__(self):
-            self.current = self.peak = 0
-            self._sizes = {}
-
-        def malloc_postprocess(self, **kw):
-            self._sizes[kw["mem_ptr"]] = kw["mem_size"]
-            self.current += kw["mem_size"]
-            self.peak = max(self.peak, self.current)
-
-        def free_postprocess(self, **kw):
-            self.current -= self._sizes.pop(kw["mem_ptr"], 0)
 
     monkeypatch.setattr(ds, "_dist_rows_per_block", lambda *args, **kwargs: 200)
     rng = np.random.default_rng(2)
@@ -175,7 +159,7 @@ def test_dist_moments_hold_one_block_of_rows(monkeypatch):
     cp.get_default_memory_pool().free_all_blocks()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        with _Peak() as hook:
+        with PeakBytes() as hook:
             ds.dist_moments(hm)
     # The block model plus the one-hot variant chunks; the n x n form held
     # about 750 MB here.
