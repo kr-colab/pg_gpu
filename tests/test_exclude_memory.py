@@ -171,6 +171,26 @@ def test_mean_nsl_in_small_blocks_matches_prefiltered_include(monkeypatch, engin
                                rtol=1e-12, equal_nan=True)
 
 
+def test_perwin_stats_never_copy_the_matrix(monkeypatch):
+    # zns, omega, mu_ld and the distance moments each read a window's own
+    # sites straight off the unfiltered rows (or, for zns's precompute, one
+    # gather of the kept sites); none of them should ever build the whole
+    # filtered-copy _FusedSites.matrix.
+    from pg_gpu.windowed_analysis import _FusedSites
+    accessed = []
+    real_getter = _FusedSites.matrix.fget
+    def tracked(self):
+        accessed.append(True)
+        return real_getter(self)
+    monkeypatch.setattr(_FusedSites, "matrix", property(tracked))
+
+    hap, pos = _data(2_000, seed=5)
+    bins = np.arange(1, 20_002, 2_000, dtype=float)
+    stats = ('zns', 'omega', 'mu_ld', 'dist_var', 'dist_skew', 'dist_kurt')
+    windowed_statistics_fused(_hm(hap, pos), bins, statistics=stats,
+                              missing_data='exclude')
+    assert not accessed
+
 
 @pytest.mark.parametrize("gathers", [False, True], ids=["views", "gathered"])
 def test_nsl_block_fits_its_memory_budget(monkeypatch, gathers):

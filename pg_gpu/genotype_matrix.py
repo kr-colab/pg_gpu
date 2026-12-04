@@ -40,6 +40,28 @@ def _biallelic_and_alt(ac):
     return biallelic, alt
 
 
+def _biallelic_indicator(hap):
+    """Per-site biallelic mask and 0/1 alt-indicator array for ``hap``.
+
+    ``1`` where a haplotype carries the alt allele (highest present allele),
+    ``0`` for the other allele, ``-1`` where missing; see
+    ``_biallelic_and_alt`` for what counts as biallelic and as alt. Takes a
+    raw ``(n_hap, n_var)`` array rather than a ``HaplotypeMatrix``, for a
+    caller that only has one kept sites' worth of a gather.
+
+    Returns
+    -------
+    biallelic : array, bool, shape (n_var,)
+    ind : array, int8, shape hap.shape
+    """
+    from ._memutil import allele_counts
+    ac, _ = allele_counts(hap)
+    biallelic, alt = _biallelic_and_alt(ac)
+    ind = (hap == alt[None, :]).astype(cp.int8)
+    ind[hap < 0] = -1
+    return biallelic, ind
+
+
 class GenotypeMatrix:
     """Diploid genotype matrix with values 0 (hom ref), 1 (het), 2 (hom alt).
 

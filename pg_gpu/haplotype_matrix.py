@@ -1697,14 +1697,8 @@ class HaplotypeMatrix:
         """
         if self.device == 'CPU':
             self.transfer_to_gpu()
-        from ._memutil import allele_counts
-        from .genotype_matrix import _biallelic_and_alt
-
-        hap = self.haplotypes
-        ac, _ = allele_counts(hap)
-        _, alt = _biallelic_and_alt(ac)
-        ind = (hap == alt[None, :]).astype(cp.int8)
-        ind[hap < 0] = -1
+        from .genotype_matrix import _biallelic_indicator as _indicator
+        _, ind = _indicator(self.haplotypes)
         return ind
 
     def _biallelic_mask(self) -> cp.ndarray:

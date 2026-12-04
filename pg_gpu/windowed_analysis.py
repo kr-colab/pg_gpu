@@ -2739,9 +2739,8 @@ class _FusedSites:
     @property
     def matrix(self):
         """``rows`` restricted to the kept sites. The first use copies the
-        kept sites, so only statistics that need them as one matrix (the
-        per-window LD and distance blocks) read it; Garud's H and nSL never
-        do."""
+        kept sites, so only ``per_site``'s capped fallback reads it; every
+        other consumer gathers through ``columns``/``per_site`` instead."""
         if self._matrix is None:
             self._matrix = (self.rows if self.keep is None
                             else self.rows._keep_sites(self.keep))
@@ -2879,7 +2878,8 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     # The sites to compute on: under 'exclude' the complete ones, less any
     # the kernels' allele capacity cannot count. Window ranges index these
-    # kept sites. Only the statistics that read sites.matrix copy them.
+    # kept sites. ZnS's precompute gathers them once; the allele cap also
+    # forces a gather, through sites.matrix (per_site's fallback).
     if _sites is not None:
         sites = pair = _sites
     else:
@@ -3206,13 +3206,30 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         from . import ld_statistics
         from . import distance_stats
         ws_np, we_np = win_start.get(), win_stop.get()
-        # These blocks slice the kept sites by window range, and ZnS builds
-        # arrays the size of the matrix, so they read the filtered copy.
-        matrix = sites.matrix
+        # Each window gathers its own columns of the kept sites straight off
+        # the unfiltered rows (sites.columns), so no copy of the matrix is
+        # read here; only ZnS's precompute below gathers the kept sites once,
+        # to amortize it across every window.
+        rows = sites.rows
 
         stat_arrays = {s: np.full(n_windows, np.nan) for s in perwin_stats}
         need_dist = bool(perwin_stats & _DIST_MOMENT_STATS)
         need_winmat = bool(perwin_stats - {'zns'})
+
+        # Precompute for fused ZnS path: the one gather the kept sites need,
+        # amortized across every window instead of redone per window. Also
+        # gives the biallelic mask the warning below needs, so omega alone
+        # (no copy of any kind) is the only case that computes it fresh.
+        bmask = None
+        if 'zns' in stat_arrays:
+            from .genotype_matrix import _biallelic_indicator
+            hap_kept = rows.haplotypes[:, sites.columns()]
+            bmask, ind = _biallelic_indicator(hap_kept)
+            hap_clean = cp.where(ind >= 0, ind, 0).astype(cp.float64)
+            valid_mask = (ind >= 0).astype(cp.float64)
+            # Zeroing hap_clean (not valid_mask) forces dac==0 at multiallelic
+            # sites, so the per-window segregating filter excludes them from ZnS.
+            hap_clean[:, ~bmask] = 0.0
 
         # zns/omega restrict to biallelic; the excluded multiallelic sites are
         # the same across the scan, so warn once here rather than once per
@@ -3220,20 +3237,10 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         # own restriction drops nothing and stays silent).
         from ._warnings import _warn_biallelic_only
         if {'zns', 'omega'} & stat_arrays.keys():
-            bmask = matrix._biallelic_mask()
+            if bmask is None:
+                bmask = sites.per_site(lambda m: m._biallelic_mask())
             _warn_biallelic_only(int((~bmask).sum()),
                                  context="windowed_analysis")
-
-        # Precompute for fused ZnS path
-        if 'zns' in stat_arrays:
-            # Count on the 0/1 biallelic indicator so {0,2}/{1,2} codings are
-            # handled.
-            ind = matrix._biallelic_indicator()
-            hap_clean = cp.where(ind >= 0, ind, 0).astype(cp.float64)
-            valid_mask = (ind >= 0).astype(cp.float64)
-            # Zeroing hap_clean (not valid_mask) forces dac==0 at multiallelic
-            # sites, so the per-window segregating filter excludes them from ZnS.
-            hap_clean[:, ~bmask] = 0.0
 
         for wi in range(n_windows):
             s, e = int(ws_np[wi]), int(we_np[wi])
@@ -3253,11 +3260,11 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
                     use_projection=True)
 
             if need_winmat:
-                win_mat = HaplotypeMatrix(matrix.haplotypes[:, s:e],
-                                           matrix.positions[s:e],
-                                           phased=matrix.phased,
-                                           ploidy=matrix.ploidy,
-                                           polarized=matrix.polarized)
+                win_mat = HaplotypeMatrix(rows.haplotypes[:, sites.columns(s, e)],
+                                           sites.positions[s:e],
+                                           phased=rows.phased,
+                                           ploidy=rows.ploidy,
+                                           polarized=rows.polarized)
                 if 'omega' in stat_arrays:
                     # Feed already-biallelic input so omega's own restriction
                     # drops nothing and stays silent; warned once for the scan

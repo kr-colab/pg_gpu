@@ -1188,6 +1188,13 @@ Bug fixes
   scan now carries each haplotype pair's shared length from one block of
   kept sites to the next, so it gathers one block at a time and gives
   the same scores as one scan of the whole region.
+* The windowed ``zns``, ``omega``, ``mu_ld``, ``dist_var``, ``dist_skew``
+  and ``dist_kurt`` also built a filtered copy of the whole matrix under
+  ``missing_data='exclude'`` or the allele cap, in the chunked engine too
+  -- the same risk as ``mean_nsl`` above. Each now gathers a window's
+  sites directly off the unfiltered matrix; ``zns`` still gathers the
+  kept sites once, amortized across every window, but no longer needs a
+  materialized copy to do it.
 
 New warnings
 ~~~~~~~~~~~~
