@@ -1701,13 +1701,17 @@ class TestWindowedGarudCorrectness:
 
 
 class TestWindowVariantRanges:
-    """``_window_variant_ranges`` maps each window's bp bounds to its right-open
-    contiguous variant-index range ``[start, stop)`` -- the one membership rule
-    both fast engines share -- correctly for contiguous, overlapping, nested,
-    unordered, empty and boundary-exact windows.
+    """``_window_variant_ranges`` maps each window's bounds to its right-open
+    contiguous variant-index range ``[start, stop)`` by locating them in a
+    sorted reference axis -- the one membership rule every window family shares.
 
-    Reference values are recomputed by brute force (a boolean membership mask
-    + ``searchsorted``), independent of any engine.
+    Covered for all three reference modes: bp/regions (reference = positions,
+    bp-valued bounds), snp + exclude (reference = kept variant indices, raw
+    variant-index bounds remapped onto the post-exclude axis), and the ``None``
+    passthrough (bounds already variant indices). Each is exercised across
+    contiguous, overlapping, nested, unordered, empty and boundary-exact
+    windows, with reference values recomputed by brute force (a boolean
+    membership mask + ``searchsorted``), independent of any engine.
     """
 
     # Sorted variant positions, and a battery of windows exercising every
@@ -1724,6 +1728,24 @@ class TestWindowVariantRanges:
     ], dtype=np.float64)
     STARTS = WIN[:, 0]
     STOPS = WIN[:, 1]
+
+    # snp-window case: the "windows" are raw variant-index ranges, and under
+    # missing-data exclusion the surviving ("kept") variant indices are a sorted
+    # subset of 0..n_var. Locating the raw bounds in `keep` remaps each window
+    # onto the post-exclude axis. Bounds listed out of start order again, with
+    # the empty and boundary-exact cases.
+    KEEP = np.array([0, 2, 3, 5, 6, 9], dtype=np.int32)
+    VAR = np.array([
+        (0, 3),      # kept {0, 2}                   -> [0, 2)
+        (3, 6),      # kept {3, 5}                   -> [2, 4)
+        (0, 10),     # every kept index              -> [0, 6)
+        (1, 2),      # 1 is excluded -> empty        -> [1, 1)
+        (6, 9),      # boundary-exact: 6 in, 9 out   -> [4, 5)
+        (9, 10),     # kept {9}                      -> [5, 6)
+        (10, 20),    # out of range -> empty         -> [6, 6)
+    ], dtype=np.int64)
+    VAR_STARTS = VAR[:, 0]
+    VAR_STOPS = VAR[:, 1]
 
     @classmethod
     def _member(cls):
@@ -1747,6 +1769,36 @@ class TestWindowVariantRanges:
             np.testing.assert_array_equal(
                 np.arange(start[w], stop[w]), np.where(member[w])[0],
                 err_msg=f"window {w} = {tuple(self.WIN[w])}")
+
+    def test_snp_ranges_remap_onto_kept_axis(self):
+        # reference = keep: each raw variant-index bound is located among the
+        # kept indices, so [start, stop) picks exactly the kept variants whose
+        # raw index lies in the raw window [raw_start, raw_stop).
+        start, stop = _window_variant_ranges(
+            self.KEEP, self.VAR_STARTS, self.VAR_STOPS)
+        start, stop = start.get(), stop.get()
+        assert start.dtype == np.int64 and stop.dtype == np.int64
+        np.testing.assert_array_equal(
+            start, np.searchsorted(self.KEEP, self.VAR_STARTS, side='left'))
+        np.testing.assert_array_equal(
+            stop, np.searchsorted(self.KEEP, self.VAR_STOPS, side='left'))
+        # Brute force: on the kept axis (position j holds raw index keep[j]) the
+        # members of a raw window are a contiguous [start, stop) slice.
+        for w in range(len(self.VAR)):
+            lo, hi = self.VAR_STARTS[w], self.VAR_STOPS[w]
+            member = np.where((self.KEEP >= lo) & (self.KEEP < hi))[0]
+            np.testing.assert_array_equal(
+                np.arange(start[w], stop[w]), member,
+                err_msg=f"snp window {w} = {tuple(self.VAR[w])}")
+
+    def test_none_reference_is_passthrough(self):
+        # reference = None: the bounds are already variant indices (snp with no
+        # exclusion, or raw pre-exclude windows), returned unchanged as int64.
+        start, stop = _window_variant_ranges(
+            None, self.VAR_STARTS, self.VAR_STOPS)
+        assert start.dtype == np.int64 and stop.dtype == np.int64
+        np.testing.assert_array_equal(start.get(), self.VAR_STARTS)
+        np.testing.assert_array_equal(stop.get(), self.VAR_STOPS)
 
 
 class TestWindowAccumulator:
@@ -1854,6 +1906,34 @@ class TestWindowAccumulator:
         got = self.acc.max(v)
         assert got[0] == hi                        # exact, not rounded to 1.0
         assert got[0] > 1.0
+
+    def test_snp_keep_reference_counts_and_sum(self):
+        # Building from a keep reference (snp + exclude) wires the remap through
+        # __init__: counts and sum match a brute-force reduction over the kept
+        # variants whose raw index falls in each raw window.
+        keep = TestWindowVariantRanges.KEEP
+        vs = TestWindowVariantRanges.VAR_STARTS
+        ve = TestWindowVariantRanges.VAR_STOPS
+        acc = _WindowAccumulator(keep, vs, ve)
+        member = [np.where((keep >= lo) & (keep < hi))[0]
+                  for lo, hi in zip(vs, ve)]
+        np.testing.assert_array_equal(
+            self._host(acc.counts()), np.array([len(m) for m in member]))
+        rng = np.random.RandomState(4)
+        v = rng.randn(len(keep))     # one value per kept variant (kept axis)
+        got = self._host(acc.sum(v))
+        exp = np.array([v[m].sum() for m in member])
+        np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12)
+
+    def test_none_reference_counts_are_raw_spans(self):
+        # reference = None: ranges are the raw variant indices verbatim, so each
+        # window's count is simply hi - lo (no searchsort applied).
+        vs = np.array([0, 2, 4, 6], dtype=np.int64)
+        ve = np.array([3, 5, 7, 9], dtype=np.int64)
+        acc = _WindowAccumulator(None, vs, ve)
+        np.testing.assert_array_equal(self._host(acc.start), vs)
+        np.testing.assert_array_equal(self._host(acc.stop), ve)
+        np.testing.assert_array_equal(self._host(acc.counts()), ve - vs)
 
 
 class TestWindowsEmptiedByExclude:
@@ -2135,6 +2215,61 @@ class TestEngineGridAgreement:
                                        rtol=1e-9, atol=1e-11, equal_nan=True,
                                        err_msg=f"scatter vs fallback: {bare}")
 
+    def test_snp_windows_single_pop_all_engines(self):
+        # Fixed-count snp windows agree across all three engines on the
+        # single-pop stats. As with the region case, a pure shared-stat request
+        # runs the scatter engine, 'garud_h1' forces the fused engine, and the
+        # per-window fallback is the reference. pi's agreement confirms every
+        # path divides by the inclusive per-base span of a snp window
+        # (first..last variant position) -- the span off-by-one these tests
+        # guard against.
+        hm, _ = _region_case()
+        shared = ['pi', 'theta_w', 'tajimas_d', 'segregating_sites']
+        kw = dict(window_type='snp', window_size=60, step_size=60)
+        scatter = windowed_analysis(hm, statistics=shared, **kw)
+        fused = windowed_analysis(hm, statistics=shared + ['garud_h1'], **kw)
+        fb = WindowedAnalyzer(statistics=shared + ['garud_h1'],
+                              progress_bar=False, **kw).compute(hm)
+        assert len(scatter) == len(fused) == len(fb) > 1
+        for k in shared + ['garud_h1']:
+            np.testing.assert_allclose(fused[k].to_numpy(dtype=float),
+                                       fb[k].to_numpy(dtype=float),
+                                       rtol=1e-9, atol=1e-11, equal_nan=True,
+                                       err_msg=f"fused vs fallback: {k}")
+            if k in shared:
+                np.testing.assert_allclose(
+                    scatter[k].to_numpy(dtype=float),
+                    fb[k].to_numpy(dtype=float),
+                    rtol=1e-9, atol=1e-11, equal_nan=True,
+                    err_msg=f"scatter vs fallback: {k}")
+
+    def test_snp_windows_two_pop_all_engines(self):
+        # Two-pop stats over fixed-count snp windows agree across all three
+        # engines; dxy's agreement confirms the per-base span normalization on
+        # the two-pop snp path. The fallback suffixes the population pair.
+        hm, _ = _region_case(seed=1)
+        pops = ['p1', 'p2']
+        kw = dict(window_type='snp', window_size=60, step_size=60)
+        scatter = windowed_analysis(hm, statistics=['fst_hudson', 'dxy'],
+                                    populations=pops, **kw)
+        fused = windowed_analysis(hm, statistics=['fst_hudson', 'dxy',
+                                                  'garud_h1'],
+                                  populations=pops, **kw)
+        fb = WindowedAnalyzer(statistics=['fst_hudson', 'dxy'],
+                              populations=pops,
+                              progress_bar=False, **kw).compute(hm)
+        assert len(scatter) == len(fused) == len(fb) > 1
+        for bare, suffixed in (('fst_hudson', 'fst_hudson_p1_p2'),
+                               ('dxy', 'dxy_p1_p2')):
+            np.testing.assert_allclose(fused[bare].to_numpy(dtype=float),
+                                       fb[suffixed].to_numpy(dtype=float),
+                                       rtol=1e-9, atol=1e-11, equal_nan=True,
+                                       err_msg=f"fused vs fallback: {bare}")
+            np.testing.assert_allclose(scatter[bare].to_numpy(dtype=float),
+                                       fb[suffixed].to_numpy(dtype=float),
+                                       rtol=1e-9, atol=1e-11, equal_nan=True,
+                                       err_msg=f"scatter vs fallback: {bare}")
+
 
 def _host(a):
     return a.get() if hasattr(a, "get") else np.asarray(a)
@@ -2382,7 +2517,7 @@ class TestFallbackKeepsEmptyWindows:
         return HaplotypeMatrix(hap, pos, 1, 3000,
                                sample_sets={'a': [0, 1, 2, 3], 'b': [4, 5, 6, 7]})
 
-    @pytest.mark.parametrize("window_type", ["bp", "regions"])
+    @pytest.mark.parametrize("window_type", ["bp", "regions", "snp"])
     @pytest.mark.parametrize("missing_data", ["include", "exclude"])
     @pytest.mark.parametrize("pops, stats", [
         (None, ['pi', 'theta_w', 'tajimas_d', 'segregating_sites', 'garud_h1',
@@ -2392,8 +2527,13 @@ class TestFallbackKeepsEmptyWindows:
     ], ids=["no-pop", "one-pop", "two-pop"])
     def test_fallback_matches_fast_engine(self, window_type, missing_data,
                                           pops, stats):
-        kw = (dict(window_type='regions', regions=self.REGIONS)
-              if window_type == 'regions' else dict(window_size=1000))
+        if window_type == 'regions':
+            kw = dict(window_type='regions', regions=self.REGIONS)
+        elif window_type == 'snp':
+            # 40 variants -> four non-overlapping 10-variant snp windows.
+            kw = dict(window_type='snp', window_size=10, step_size=10)
+        else:
+            kw = dict(window_size=1000)
         fallback = WindowedAnalyzer(statistics=stats, populations=pops,
                                     missing_data=missing_data,
                                     progress_bar=False, **kw).compute(self._hm())
@@ -2403,12 +2543,101 @@ class TestFallbackKeepsEmptyWindows:
         suffix = f"_{'_'.join(pops)}" if pops else ""
         fallback = fallback.rename(columns={f"{s}{suffix}": s for s in stats})
         assert len(fallback) == len(fast)
-        assert 0 in fallback['n_variants'].tolist()
+        # bp/regions have a window with no variant here; snp windows always hold
+        # exactly window_size variants, so there is no empty one to assert on.
+        if window_type != 'snp':
+            assert 0 in fallback['n_variants'].tolist()
         np.testing.assert_array_equal(fallback['n_variants'], fast['n_variants'])
         for s in stats:
             np.testing.assert_allclose(fallback[s].to_numpy(float),
                                        fast[s].to_numpy(float),
                                        rtol=1e-9, equal_nan=True)
+
+
+class TestSnpWindowEdges:
+    """Fixed-count snp windows past the straightforward case: overlapping
+    windows, a matrix with too few variants to fill one, and a window that
+    'exclude' empties. The fast engines (scatter for the shared stats, fused
+    once 'garud_h1' is asked for) must give the per-window fallback's rows and
+    values in each.
+    """
+
+    @staticmethod
+    def _hm(n_var, n_hap=10, seed=3, missing_cols=None):
+        rng = np.random.default_rng(seed)
+        hap = rng.integers(0, 2, (n_hap, n_var)).astype(np.int8)
+        if missing_cols is not None:
+            # Put a missing call in every listed column so 'exclude' drops it.
+            hap[0, missing_cols] = -1
+        pos = np.arange(n_var) * 100 + 1
+        return HaplotypeMatrix(hap, pos, 1, n_var * 100,
+                               sample_sets={'a': list(range(n_hap // 2)),
+                                            'b': list(range(n_hap // 2, n_hap))})
+
+    # A pure shared-stat list runs the scatter engine; adding 'garud_h1'
+    # (fused-only) forces the fused engine. Both are checked against the
+    # fallback.
+    SCATTER = ['pi', 'theta_w', 'tajimas_d', 'segregating_sites']
+    FUSED = ['pi', 'theta_w', 'garud_h1', 'het_expected']
+
+    @pytest.mark.parametrize("stats", [SCATTER, FUSED], ids=["scatter", "fused"])
+    @pytest.mark.parametrize("missing_data", ["include", "exclude"])
+    def test_overlapping_windows_match_fallback(self, stats, missing_data):
+        # step_size < window_size: consecutive snp windows share variants. The
+        # fast path must advance by step and still divide each window by its
+        # own inclusive span, so it agrees with the fallback window for window.
+        missing = [2, 7, 11, 20, 26] if missing_data == 'exclude' else None
+        hm = self._hm(30, missing_cols=missing)
+        kw = dict(window_type='snp', window_size=10, step_size=4)
+        fast = windowed_analysis(hm, statistics=stats,
+                                 missing_data=missing_data, **kw)
+        fb = WindowedAnalyzer(statistics=stats, missing_data=missing_data,
+                              progress_bar=False, **kw).compute(hm)
+        assert len(fast) == len(fb) > 1
+        np.testing.assert_array_equal(fast['n_variants'], fb['n_variants'])
+        for s in stats:
+            np.testing.assert_allclose(fast[s].to_numpy(float),
+                                       fb[s].to_numpy(float),
+                                       rtol=1e-9, equal_nan=True,
+                                       err_msg=f"{s}")
+
+    @pytest.mark.parametrize("stats", [SCATTER, FUSED], ids=["scatter", "fused"])
+    def test_too_few_variants_is_empty(self, stats):
+        # n_variants < window_size: no window can be filled, so every engine
+        # returns an empty frame (the fallback never enters its loop) rather
+        # than one short window or a crash.
+        hm = self._hm(6)
+        kw = dict(window_type='snp', window_size=10, step_size=10)
+        fb = WindowedAnalyzer(statistics=stats,
+                              progress_bar=False, **kw).compute(hm)
+        fast = windowed_analysis(hm, statistics=stats, **kw)
+        assert len(fb) == 0
+        assert len(fast) == 0
+
+    @pytest.mark.parametrize("stats", [
+        ['pi', 'theta_w', 'max_daf', 'segregating_sites'],
+        ['pi', 'max_daf', 'garud_h1'],
+    ], ids=["scatter", "fused"])
+    def test_window_emptied_by_exclude_matches_fallback(self, stats):
+        # Under 'exclude' a whole snp window can lose every variant to missing
+        # data. max_daf must come back NaN there (not 0.0), matching the
+        # fallback, which needs the pre-exclude variant ranges to tell an
+        # exclude-emptied window from one that genuinely held no variant.
+        hm = self._hm(15, missing_cols=range(5, 10))  # middle window emptied
+        kw = dict(window_type='snp', window_size=5, step_size=5)
+        fast = windowed_analysis(hm, statistics=stats,
+                                 missing_data='exclude', **kw)
+        fb = WindowedAnalyzer(statistics=stats, missing_data='exclude',
+                              progress_bar=False, **kw).compute(hm)
+        assert len(fast) == len(fb) == 3
+        # The middle window is emptied by exclude; its neighbours keep variants.
+        assert fast['n_variants'].tolist() == [5, 0, 5]
+        assert np.isnan(fast['max_daf'].to_numpy(float)[1])
+        for s in stats:
+            np.testing.assert_allclose(fast[s].to_numpy(float),
+                                       fb[s].to_numpy(float),
+                                       rtol=1e-9, equal_nan=True,
+                                       err_msg=f"{s}")
 
 
 class TestMixedRequests:

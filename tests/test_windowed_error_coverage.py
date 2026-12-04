@@ -71,21 +71,6 @@ def test_fused_transfers_cpu_matrix():
     assert m.device == "GPU"
     assert np.isfinite(result["pi"][0])
 
-# snp windows route to the per-window fallback, so stats that aren't
-# implemented there still raise.
-_SNP_UNSUPPORTED = ["mean_nsl", "zns"]
-
-
-@pytest.mark.parametrize("window_type,stat",
-                         [("snp", s) for s in _SNP_UNSUPPORTED])
-def test_deferred_window_type_stats_raise(window_type, stat):
-    m = _matrix(n_var=40)
-    regions = (pd.DataFrame({"start": [100], "end": [3000]})
-               if window_type == "regions" else None)
-    with pytest.raises(NotImplementedError):
-        windowed_analysis(m, window_size=10, window_type=window_type,
-                          statistics=[stat], regions=regions)
-
 
 # ── unknown keyword arguments ──────────────────────────────────────────
 # Only the fallback and the local-PCA dispatch read **kwargs, so the check

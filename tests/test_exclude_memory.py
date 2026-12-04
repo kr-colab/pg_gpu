@@ -16,6 +16,8 @@ from pg_gpu.windowed_analysis import (
     _TWO_POP_STATS, windowed_analysis, windowed_statistics_fused,
     windowed_statistics_fused_chunked)
 
+from .conftest import snp_window_args
+
 POPS = {'a': list(range(0, 40)), 'b': list(range(40, 80))}
 
 
@@ -92,6 +94,7 @@ def test_chunked_exclude_peak_is_near_include(small_blocks, stats, kw):
 
 @pytest.mark.parametrize("engine", [windowed_statistics_fused,
                                     windowed_statistics_fused_chunked])
+@pytest.mark.parametrize("window_type", ["bp", "snp"])
 @pytest.mark.parametrize("stats, kw", [
     (('pi', 'theta_w', 'tajimas_d', 'max_daf', 'mu_sfs', 'daf_hist',
       'het_expected', 'garud_h1', 'mean_nsl', 'zns', 'snp_dist_mean'), {}),
@@ -100,22 +103,45 @@ def test_chunked_exclude_peak_is_near_include(small_blocks, stats, kw):
      {'population': 'a', 'pop1': 'a', 'pop2': 'b'}),
 ], ids=["all-rows", "one-pop", "two-pop"])
 def test_exclude_with_allele_cap_matches_prefiltered_include(
-        small_blocks, engine, stats, kw):
+        small_blocks, engine, window_type, stats, kw):
     # 'exclude' plus the allele cap, through the keep index, equals
-    # 'include' on a matrix that holds only the kept sites.
+    # 'include' on a matrix that holds only the kept sites. For snp windows
+    # the variant-index ranges are anchored on the unfiltered sites, so the
+    # reference remaps them onto its own kept sites (searchsorted) and takes
+    # the same bp window bounds -- matching column for column.
     hap, pos = _data(4_000, seed=3)
     hap[5, 100] = 9             # over the kernels' allele capacity
     hap[70, 2_500] = 9
     bins = np.arange(1, 40_002, 4_000, dtype=float)
+    if window_type == 'snp':
+        win = snp_window_args(pos, window_size=1_000, step_size=1_000)
+        var_starts_np, var_stops_np = win['var_starts'].get(), win['var_stops'].get()
+
+    def run(matrix, statistics, missing_data, keep=None, **ref_kw):
+        # bp passes edges; snp passes the variant-index ranges, remapped onto
+        # the matrix's kept sites when it holds only those (the reference).
+        if window_type == 'bp':
+            return engine(matrix, bins, statistics=statistics,
+                          missing_data=missing_data, **ref_kw)
+        if keep is None:
+            var_starts, var_stops = win['var_starts'], win['var_stops']
+        else:
+            keep_idx = np.flatnonzero(keep)
+            var_starts = cp.asarray(np.searchsorted(keep_idx, var_starts_np))
+            var_stops = cp.asarray(np.searchsorted(keep_idx, var_stops_np))
+        return engine(matrix, statistics=statistics, missing_data=missing_data,
+                      var_starts=var_starts, var_stops=var_stops,
+                      _win_starts=win['_win_starts'], _win_stops=win['_win_stops'],
+                      **ref_kw)
+
     with pytest.warns(Warning):
-        got = engine(_hm(hap, pos), bins, statistics=stats,
-                     missing_data='exclude', **kw)
+        got = run(_hm(hap, pos), stats, 'exclude', **kw)
 
     def prefiltered(statistics, rows, cap_rows, **ref_kw):
         keep = (~(hap[rows] < 0).any(axis=0)) & (hap[cap_rows].max(axis=0) < 8)
         assert 0 < keep.sum() < hap.shape[1]
-        return engine(_hm(hap[:, keep], pos[keep]), bins, statistics=statistics,
-                      missing_data='include', **ref_kw)
+        return run(_hm(hap[:, keep], pos[keep]), statistics, 'include',
+                   keep=keep, **ref_kw)
 
     def check(ref, names):
         for name in names:
@@ -140,9 +166,14 @@ def test_exclude_with_allele_cap_matches_prefiltered_include(
     prefix = {'chrom', 'n_variants'}
     check(single_ref, [name for name in single_ref if name not in prefix])
     check(pair_ref, [name for name in pair_ref if name not in prefix])
-    # n_variants counts the sites complete in every named population.
-    complete = pos[~(hap[POPS['a'] + POPS['b']] < 0).any(axis=0)]
-    expected = np.diff(np.searchsorted(complete, bins, side='left'))
+    # n_variants counts the sites complete in every named population, ignoring
+    # the allele cap.
+    both_complete = ~(hap[POPS['a'] + POPS['b']] < 0).any(axis=0)
+    if window_type == 'bp':
+        expected = np.diff(np.searchsorted(pos[both_complete], bins, side='left'))
+    else:
+        expected = [int(both_complete[a:b].sum())
+                    for a, b in zip(var_starts_np, var_stops_np)]
     np.testing.assert_array_equal(got['n_variants'], expected)
 
 

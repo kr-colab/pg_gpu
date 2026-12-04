@@ -219,6 +219,27 @@ def founder_haplotypes(rng, n_hap, n_var, n_founders):
     return founders[rng.integers(0, n_founders, size=n_hap)]
 
 
+def snp_window_args(positions, window_size, step_size):
+    """Direct-engine keyword arguments for an ``snp`` window grid, exactly as
+    the ``windowed_analysis`` dispatch builds them.
+
+    ``var_starts``/``var_stops`` are contiguous variant-index ranges over the
+    unfiltered sites (so an ``exclude`` request remaps them onto its kept
+    sites). ``_win_starts``/``_win_stops`` are the bp window bounds the result
+    frame and span normalization read, a window's end being its last variant's
+    position, inclusive -- so index ``var_stops - 1``, never ``var_stops``,
+    which can be ``len(positions)`` and run off the end.
+    """
+    import cupy as cp
+    pos_np = cp.asnumpy(positions)
+    n = len(pos_np)
+    var_starts = cp.arange(0, n - window_size + 1, step_size)
+    var_stops = var_starts + window_size
+    return dict(var_starts=var_starts, var_stops=var_stops,
+                _win_starts=pos_np[var_starts.get()],
+                _win_stops=pos_np[var_stops.get() - 1])
+
+
 def garud_reference(hap):
     """Garud H1, H12, H123, H2/H1 and the distinct count from exact unique rows."""
     _, counts = np.unique(hap, axis=0, return_counts=True)
