@@ -7,6 +7,8 @@ with intelligent memory management and GPU acceleration.
 
 import difflib
 import inspect
+import functools
+
 import numpy as np
 import cupy as cp
 import pandas as pd
@@ -2657,7 +2659,6 @@ class _FusedSites:
             self.rows.transfer_to_gpu()
         self.missing_data = missing_data
         self._matrix = None
-        self._max_allele = None
 
         # garud_h_windows handles 'exclude' and any allele count itself.
         garud_only = stats <= set(_FUSED_GARUD_STATS)
@@ -2737,12 +2738,9 @@ class _FusedSites:
             if isinstance(out, tuple):
                 return tuple(v[self.keep] for v in out)
             return out[self.keep]
-        n_kept = int(self.keep.size)
-        if n_kept == 0:
-            return func(self.rows._keep_sites(self.keep))
         step = self._per_site_block()
         outs = [func(self.rows._keep_sites(self.keep[lo:lo + step]))
-                for lo in range(0, n_kept, step)]
+                for lo in range(0, max(int(self.keep.size), 1), step)]
         if isinstance(outs[0], tuple):
             return tuple(cp.concatenate(parts) for parts in zip(*outs))
         return cp.concatenate(outs)
@@ -2756,17 +2754,14 @@ class _FusedSites:
             1, bytes_per_element=self.rows.num_haplotypes + _PER_SITE_FUNC_BYTES,
             n_intermediates=1, memory_fraction=0.35)
 
-    @property
+    @functools.cached_property
     def max_allele(self):
         """The largest allele index at a kept site (0 with none), from one
         per-site reduction of the rows, not a copy of the kept sites."""
-        if self._max_allele is None:
-            if self.positions.size == 0:
-                self._max_allele = 0
-            else:
-                site_max = self.rows.haplotypes.max(axis=0)[self.columns()]
-                self._max_allele = max(int(site_max.max()), 0)
-        return self._max_allele
+        if self.positions.size == 0:
+            return 0
+        site_max = self.rows.haplotypes.max(axis=0)[self.columns()]
+        return max(int(site_max.max()), 0)
 
     def incomplete(self):
         """Per kept site, whether a row of ``rows`` has a missing call; None
@@ -3260,7 +3255,12 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         # own restriction drops nothing and stays silent).
         from ._warnings import _warn_biallelic_only
         if {'zns', 'omega'} & stat_arrays.keys():
-            bmask = sites.per_site(lambda m: m._biallelic_mask())
+            from ._memutil import allele_counts
+            from .genotype_matrix import _biallelic_and_alt
+            # A site's biallelic mask and alt allele depend on that site
+            # alone, so one per-site pass serves every window.
+            bmask, alt = sites.per_site(
+                lambda m: _biallelic_and_alt(allele_counts(m.haplotypes)[0]))
             _warn_biallelic_only(int((~bmask).sum()),
                                  context="windowed_analysis")
 
@@ -3273,10 +3273,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
                 continue
 
             # Each window reads only its own kept sites: a view without a
-            # keep index, else a gather of the window's columns. A site's
-            # biallelic indicator and mask depend on that site alone, so
-            # building them per window gives the values a whole-matrix pass
-            # would, without arrays the size of the matrix.
+            # keep index, else a gather of the window's columns.
             cols = sites.columns(s, e)
             win_mat = HaplotypeMatrix(rows.haplotypes[:, cols], rows.positions[cols],
                                       phased=rows.phased, ploidy=rows.ploidy,
@@ -3290,13 +3287,13 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
                 # estimator (Ragsdale & Gravel 2019), the default of
                 # ld_statistics.zns(estimator='auto') on HaplotypeMatrix
                 # inputs.
-                ind = win_mat._biallelic_indicator()
-                hap_clean = cp.where(ind >= 0, ind, 0).astype(cp.float64)
-                valid_mask = (ind >= 0).astype(cp.float64)
-                hap_clean[:, ~win_mat._biallelic_mask()] = 0.0
+                hap = win_mat.haplotypes
+                hap_clean = (hap == alt[s:e]).astype(cp.float64)
+                valid_mask = (hap >= 0).astype(cp.float64)
+                hap_clean[:, ~bmask[s:e]] = 0.0
                 stat_arrays['zns'][wi] = ld_statistics._zns_from_precomputed(
                     hap_clean, valid_mask, 0, e - s, use_projection=True)
-                del ind, hap_clean, valid_mask
+                del hap_clean, valid_mask
 
             if 'omega' in stat_arrays:
                 # Feed already-biallelic input so omega's own restriction

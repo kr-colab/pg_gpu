@@ -535,7 +535,7 @@ def _zns_tiled(mat, missing_data='include', tile_size=512, use_projection=False)
     estimator (Ragsdale & Gravel 2019, σ_D² = D²/π² per pair) over
     naive r². ``missing_data`` is applied first either way, so
     ``'exclude'`` restricts to complete sites before the estimator runs,
-    matching ``_build_sigma_d2_matrix`` (omega's projection path).
+    as omega's projection path does.
     """
     hap_clean, valid_mask, m = _prepare_segregating(mat, missing_data)
     if m < 2:
@@ -755,22 +755,6 @@ def _zns_biallelic(hm, missing_data='include', estimator='auto'):
                       use_projection=(estimator == 'sigma_d2'))
 
 
-def _build_sigma_d2_matrix(mat, missing_data='include'):
-    """Build full m×m σ_D² matrix using unbiased estimators.
-
-    Used by omega() when estimator='sigma_d2'. Undefined pairs are NaN,
-    with the validity rule of ``_tile_sigma_d2``.
-    """
-    hap_clean, valid_mask, m = _prepare_segregating(mat, missing_data)
-    if m < 2:
-        return cp.zeros((0, 0), dtype=cp.float64)
-
-    tile, valid = _tile_sigma_d2(hap_clean, valid_mask, hap_clean, valid_mask)
-    result = cp.where(valid, tile, cp.nan)
-    cp.fill_diagonal(result, 0.0)
-    return result
-
-
 @_phase_dependent
 def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     """Kim and Nielsen's Omega: max ratio of within-partition to
@@ -872,12 +856,13 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
 _OMEGA_BYTES_PER_PAIR = 160
 
 
-def _omega_tile_size(free=None, memory_fraction=0.25):
+def _omega_tile_size(memory_fraction=0.25):
     """Sites per side of one omega tile, from free GPU memory."""
     import math
-    if free is None:
-        free = cp.cuda.Device().mem_info[0]
-    return max(64, math.isqrt(int(free * memory_fraction) // _OMEGA_BYTES_PER_PAIR))
+    from ._memutil import estimate_variant_chunk_size
+    pairs = estimate_variant_chunk_size(1, bytes_per_element=_OMEGA_BYTES_PER_PAIR,
+                                        n_intermediates=1, memory_fraction=memory_fraction)
+    return max(64, math.isqrt(pairs))
 
 
 def _omega_from_tiles(tile, m, tile_size=None):
@@ -901,7 +886,6 @@ def _omega_from_tiles(tile, m, tile_size=None):
     col_sum = cp.zeros(m, dtype=cp.float64)
     row_cnt = cp.zeros(m, dtype=cp.int64)
     col_cnt = cp.zeros(m, dtype=cp.int64)
-    has_pair = cp.zeros(m, dtype=bool)
     for i0 in range(0, m, step):
         i1 = min(i0 + step, m)
         for j0 in range(i0, m, step):
@@ -916,11 +900,9 @@ def _omega_from_tiles(tile, m, tile_size=None):
             col_sum[j0:j1] += values.sum(axis=0)
             row_cnt[i0:i1] += defined.sum(axis=1)
             col_cnt[j0:j1] += defined.sum(axis=0)
-            has_pair[i0:i1] |= defined.any(axis=1)
-            has_pair[j0:j1] |= defined.any(axis=0)
             del values, defined
 
-    keep = cp.where(has_pair)[0]
+    keep = cp.where(row_cnt + col_cnt > 0)[0]
     m = int(keep.size)
     if m < 5:
         return float('nan')
@@ -1046,8 +1028,7 @@ def _resolve_r2_matrix(r2_matrix_or_matrix, missing_data='include'):
                 mat = mat.get_subset(valid)
             elif valid.size == 0:
                 # The GenotypeMatrix constructor rejects an empty array, so
-                # short-circuit with the same no-pair (0, 0) result
-                # _build_sigma_d2_matrix gives for fewer than 2 sites.
+                # short-circuit with an empty (0, 0) matrix: no pair.
                 return cp.zeros((0, 0), dtype=cp.float64)
             else:
                 geno = mat.genotypes[:, valid]

@@ -590,7 +590,9 @@ def test_omega_from_marginals_matches_the_matrix_form(monkeypatch, tile_size, es
     for seed in range(4):
         hm = _omega_hm(seed, missing)
         if estimator == "sigma_d2":
-            r2 = ld._build_sigma_d2_matrix(hm.restrict_to_biallelic())
+            hap_clean, valid_mask, _ = ld._prepare_segregating(hm.restrict_to_biallelic())
+            tile, valid = ld._tile_sigma_d2(hap_clean, valid_mask, hap_clean, valid_mask)
+            r2 = cp.where(valid, tile, cp.nan)
         else:
             r2 = ld._resolve_r2_matrix(hm.restrict_to_biallelic())
         want = _omega_reference(cp.asnumpy(r2))
@@ -619,28 +621,13 @@ def test_omega_rogers_huff_tiles_match_one_tile(monkeypatch):
 def test_omega_holds_one_tile_not_the_matrix(monkeypatch):
     # With tiles of 500 sites, a window of 4000 sites must not hold anything
     # of m x m size.
-    from cupy.cuda import memory_hook
+    from .conftest import PeakBytes
     from pg_gpu import ld_statistics as ld
-
-    class _Peak(memory_hook.MemoryHook):
-        name = "omega-peak"
-
-        def __init__(self):
-            self.current = self.peak = 0
-            self._sizes = {}
-
-        def malloc_postprocess(self, **kw):
-            self._sizes[kw["mem_ptr"]] = kw["mem_size"]
-            self.current += kw["mem_size"]
-            self.peak = max(self.peak, self.current)
-
-        def free_postprocess(self, **kw):
-            self.current -= self._sizes.pop(kw["mem_ptr"], 0)
 
     monkeypatch.setattr(ld, "_omega_tile_size", lambda *args, **kwargs: 500)
     hm = _omega_hm(1, n_hap=50, m=4000)
     cp.get_default_memory_pool().free_all_blocks()
-    with _Peak() as hook:
+    with PeakBytes() as hook:
         omega(hm)
     # The tile model, plus the per-site arrays (the 0/1 haplotypes and their
     # valid mask as float64, the marginal sums). The m x m form held about

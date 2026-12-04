@@ -12,9 +12,10 @@ import warnings
 import cupy as cp
 import numpy as np
 import pytest
-from cupy.cuda import memory_hook
 
 from pg_gpu import HaplotypeMatrix
+
+from .conftest import PeakBytes
 from pg_gpu.windowed_analysis import (
     _TWO_POP_STATS, windowed_analysis, windowed_statistics_fused,
     windowed_statistics_fused_chunked)
@@ -25,21 +26,7 @@ wa = importlib.import_module("pg_gpu.windowed_analysis")
 POPS = {'a': list(range(0, 40)), 'b': list(range(40, 80))}
 
 
-class _PeakBytes(memory_hook.MemoryHook):
-    """Peak of the bytes the CuPy pool hands out while the hook is active."""
-    name = 'peak-bytes'
-
-    def __init__(self):
-        self.current = self.peak = 0
-        self._sizes = {}
-
-    def malloc_postprocess(self, **kw):
-        self._sizes[kw['mem_ptr']] = kw['mem_size']
-        self.current += kw['mem_size']
-        self.peak = max(self.peak, self.current)
-
-    def free_postprocess(self, **kw):
-        self.current -= self._sizes.pop(kw['mem_ptr'], 0)
+_PeakBytes = PeakBytes
 
 
 def _data(n_var, seed=0, missing_sites=0.1):
@@ -152,7 +139,6 @@ def test_exclude_with_allele_cap_matches_prefiltered_include(
     np.testing.assert_array_equal(got['n_variants'], expected)
 
 
-
 @pytest.mark.parametrize("engine", [windowed_statistics_fused,
                                     windowed_statistics_fused_chunked])
 @pytest.mark.parametrize("kw", [{}, {'population': 'b'}], ids=["all-rows", "one-pop"])
@@ -255,7 +241,6 @@ def test_per_site_after_cap_holds_one_block(monkeypatch):
     # A filtered copy would add about the whole matrix; the keep index and
     # the kept positions add a few bytes per site, and one block its calls.
     assert extra < 0.25 * hap.nbytes + 5_000 * hap.shape[0]
-
 
 
 @pytest.mark.parametrize("missing_data", ["include", "exclude"])
