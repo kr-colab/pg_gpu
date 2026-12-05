@@ -291,8 +291,8 @@ def test_r2_matrix_diploid_locally_degenerate_pair_is_nan():
 def _hand_r2_matrix_one_scattered_undefined_pair():
     """5x5 r2 matrix, every pair defined except (1, 3), to check that omega
     and zns exclude a single undefined pair from their own sums and pair
-    counts rather than treating it as a dropped site (_drop_undefined_sites
-    only drops whole rows) or letting it propagate through a cumulative sum."""
+    counts rather than treating it as a dropped site (only a site with no
+    defined pair is dropped) or letting it propagate through a sum."""
     upper = {
         (0, 1): 0.1, (0, 2): 0.2, (0, 3): 0.3, (0, 4): 0.4,
         (1, 2): 0.5, (1, 3): None, (1, 4): 0.6,
@@ -382,9 +382,6 @@ def test_resolve_r2_matrix_passthrough_and_dispatch():
     # An already-cupy array is passed straight through (identity).
     carr = cp.asarray(arr)
     assert _resolve_r2_matrix(carr) is carr
-    geno = np.array([[0, 1], [1, 1], [2, 0], [1, 2], [0, 0]], dtype=np.int8)
-    gm = GenotypeMatrix(geno, np.array([1, 2], dtype=np.int64))
-    _agree(_resolve_r2_matrix(gm), _r2_matrix_diploid(gm))
 
 
 def test_resolve_r2_matrix_exclude_drops_missing_sites():
@@ -399,15 +396,17 @@ def test_resolve_r2_matrix_exclude_drops_missing_sites():
            _resolve_r2_matrix(hm_complete, missing_data="include"))
 
 
-def test_resolve_r2_matrix_exclude_genotype_path():
-    # GenotypeMatrix exclude branch: a fully-missing column is dropped.
+def test_diploid_calls_exclude_drops_missing_sites():
+    # A fully-missing column is dropped under 'exclude', so the dosage r^2
+    # equals that of the matrix without the column.
+    from pg_gpu.ld_statistics import _diploid_calls
     geno = np.array([[0, 1, -1], [1, 1, -1], [2, 0, -1], [1, 2, -1],
                      [0, 0, -1]], dtype=np.int8)
     gm = GenotypeMatrix(geno, np.array([1, 2, 3], dtype=np.int64))
     gm_complete = GenotypeMatrix(geno[:, :2].copy(),
                                  np.array([1, 2], dtype=np.int64))
-    _agree(_resolve_r2_matrix(gm, missing_data="exclude"),
-           _resolve_r2_matrix(gm_complete, missing_data="include"))
+    _agree(_r2_matrix_diploid(_diploid_calls(gm, "exclude")),
+           _r2_matrix_diploid(gm_complete))
 
 
 # ── compute_ld_statistics multi-stat dispatcher ────────────────────────
@@ -542,3 +541,165 @@ class TestPi2MultiThresholds:
             [[2, 2, 2, 2, 0, 0, 0, 0]], dtype=cp.float64)  # pop1 (j) has n=0
         assert bool(cp.isnan(pi2(counts, populations=(0, 0, 0, 1))[0]))
         assert bool(cp.isnan(pi2(counts, populations=(1, 1, 1, 0))[0]))
+
+
+def _omega_reference(r2):
+    """Omega the m x m way: drop sites with no defined pair, then take every
+    block sum from 2-D prefix sums of the upper triangle."""
+    r2 = np.array(r2, dtype=np.float64)
+    finite = ~np.isnan(r2)
+    np.fill_diagonal(finite, False)
+    good = np.where(finite.any(axis=1))[0]
+    r2 = r2[np.ix_(good, good)]
+    m = r2.shape[0]
+    if m < 5:
+        return np.nan
+    upper = np.triu(np.nan_to_num(r2, nan=0.0), k=1)
+    defined = np.triu(~np.isnan(r2), k=1).astype(np.int64)
+    S = upper.cumsum(axis=0).cumsum(axis=1)
+    C = defined.cumsum(axis=0).cumsum(axis=1)
+    best = -np.inf
+    for l in range(3, m - 1):
+        left, left_n = S[l - 1, l - 1], C[l - 1, l - 1]
+        cross, cross_n = S[l - 1, m - 1] - left, C[l - 1, m - 1] - left_n
+        within_n = C[m - 1, m - 1] - cross_n
+        within = S[m - 1, m - 1] - cross
+        if within_n > 0 and cross_n > 0 and cross > 0:
+            best = max(best, (within / within_n) / (cross / cross_n))
+    return np.nan if best == -np.inf else best
+
+
+def _omega_hm(seed, missing=0.0, n_hap=40, m=60):
+    rng = np.random.default_rng(seed)
+    hap = (rng.random((n_hap, m)) < rng.uniform(0.1, 0.5, m)).astype(np.int8)
+    hap[:, 10:20] = hap[:, [10]]           # a block in high LD
+    hap[rng.random(hap.shape) < missing] = -1
+    return HaplotypeMatrix(hap, np.arange(m, dtype=np.int64) * 10 + 1, 1, m * 10)
+
+
+@pytest.mark.parametrize("tile_size", [None, 7, 16])
+@pytest.mark.parametrize("estimator", ["sigma_d2", "r2"])
+@pytest.mark.parametrize("missing", [0.0, 0.05], ids=["complete", "missing"])
+def test_omega_from_marginals_matches_the_matrix_form(monkeypatch, tile_size, estimator, missing):
+    # Per-site row and column sums give every block sum the 2-D prefix sums
+    # give, for any tile size.
+    from pg_gpu import ld_statistics as ld
+    if tile_size is not None:
+        monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: tile_size)
+    for seed in range(4):
+        hm = _omega_hm(seed, missing)
+        if estimator == "sigma_d2":
+            hap_clean, valid_mask, _ = ld._prepare_segregating(hm.restrict_to_biallelic())
+            tile, valid = ld._tile_sigma_d2(hap_clean, valid_mask, hap_clean, valid_mask)
+            r2 = cp.where(valid, tile, cp.nan)
+        else:
+            r2 = ld._resolve_r2_matrix(hm.restrict_to_biallelic())
+        want = _omega_reference(cp.asnumpy(r2))
+        got = omega(hm, estimator=estimator)
+        np.testing.assert_allclose(got, want, rtol=1e-12, equal_nan=True,
+                                   err_msg=f"seed {seed}")
+
+
+@pytest.mark.parametrize("tile_size", [None, 2, 3])
+def test_omega_tiles_keep_a_scattered_undefined_pair(monkeypatch, tile_size):
+    from pg_gpu import ld_statistics as ld
+    if tile_size is not None:
+        monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: tile_size)
+    r2 = _hand_r2_matrix_one_scattered_undefined_pair()
+    assert omega(cp.asarray(r2)) == pytest.approx(_omega_reference(r2), rel=1e-12)
+
+
+def test_omega_rogers_huff_tiles_match_one_tile(monkeypatch):
+    from pg_gpu import ld_statistics as ld
+    gm = GenotypeMatrix.from_haplotype_matrix(_omega_hm(5, 0.03))
+    whole = omega(gm)
+    monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: 9)
+    assert omega(gm) == pytest.approx(whole, rel=1e-12, nan_ok=True)
+
+
+def test_omega_holds_one_tile_not_the_matrix(monkeypatch):
+    # With tiles of 500 sites, a window of 4000 sites must not hold anything
+    # of m x m size.
+    from .conftest import PeakBytes
+    from pg_gpu import ld_statistics as ld
+
+    monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: 500)
+    hm = _omega_hm(1, n_hap=50, m=4000)
+    cp.get_default_memory_pool().free_all_blocks()
+    with PeakBytes() as hook:
+        omega(hm)
+    # The tile model, plus the per-site arrays (the 0/1 haplotypes and their
+    # valid mask as float64, the marginal sums). The m x m form held about
+    # 1.8 GB here; one float64 m x m array alone is 128 MB.
+    assert hook.peak < ld._LD_BYTES_PER_PAIR * 500 ** 2 + 64 * 50 * 4000
+
+
+def _r2_matrix_diploid_reference(geno):
+    """The dosage r^2 matrix the whole-matrix way, var_j as var_i.T."""
+    valid_mask = (geno >= 0).astype(cp.float64)
+    geno_clean = cp.where(geno >= 0, geno, 0).astype(cp.float64)
+    joint_n = valid_mask.T @ valid_mask
+    sum_i = geno_clean.T @ valid_mask
+    sum_j = sum_i.T
+    joint_11 = geno_clean.T @ geno_clean
+    ss_i = (geno_clean ** 2).T @ valid_mask
+    cp.maximum(joint_n, 1.0, out=joint_n)
+    joint_11 -= (sum_i * sum_j) / joint_n
+    ss_i -= (sum_i * sum_i) / joint_n
+    var_j = ss_i.T
+    undefined = (ss_i <= 0) | (var_j <= 0)
+    joint_11 *= joint_11
+    joint_11 /= ss_i
+    joint_11 /= var_j
+    joint_11[undefined] = cp.nan
+    cp.fill_diagonal(joint_11, 0.0)
+    return joint_11
+
+
+def _diploid_case(seed, missing=0.05, n_ind=30, m=50):
+    rng = np.random.default_rng(seed)
+    geno = rng.integers(0, 3, (n_ind, m)).astype(np.int8)
+    geno[:, 7] = 1                       # all heterozygous: no dosage variance
+    geno[rng.random(geno.shape) < missing] = -1
+    return GenotypeMatrix(geno, np.arange(m, dtype=np.int64) * 10 + 1)
+
+
+def test_diploid_r2_tile_matches_the_whole_matrix_bit_for_bit():
+    from pg_gpu import ld_statistics as ld
+    for seed in range(3):
+        gm = _diploid_case(seed)
+        gm.transfer_to_gpu()
+        np.testing.assert_array_equal(cp.asnumpy(ld._r2_matrix_diploid(gm)),
+                                      cp.asnumpy(_r2_matrix_diploid_reference(gm.genotypes)))
+
+
+@pytest.mark.parametrize("tile_size", [3, 8, 17])
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+def test_rogers_huff_tiles_match_one_tile(monkeypatch, tile_size, missing_data):
+    # A GenotypeMatrix takes zns and omega from dosage tiles; any tile size
+    # gives the one-tile values up to sum order.
+    from pg_gpu import ld_statistics as ld
+    for seed in range(3):
+        gm = _diploid_case(seed)
+        whole = (zns(gm, missing_data=missing_data), omega(gm, missing_data=missing_data))
+        monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: tile_size)
+        split = (zns(gm, missing_data=missing_data), omega(gm, missing_data=missing_data))
+        monkeypatch.undo()
+        np.testing.assert_allclose(split, whole, rtol=1e-12, equal_nan=True,
+                                   err_msg=f"seed {seed}")
+
+
+@pytest.mark.parametrize("stat", ["zns", "omega"])
+def test_rogers_huff_holds_one_tile_not_the_matrix(monkeypatch, stat):
+    from pg_gpu import ld_statistics as ld
+    from .conftest import PeakBytes
+    monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: 500)
+    gm = _diploid_case(4, missing=0.01, n_ind=50, m=4000)
+    gm.transfer_to_gpu()
+    fn = zns if stat == "zns" else omega
+    cp.get_default_memory_pool().free_all_blocks()
+    with PeakBytes() as hook:
+        fn(gm)
+    # The tile model plus the per-site dosage arrays; one float64 m x m
+    # array alone is 128 MB.
+    assert hook.peak < ld._LD_BYTES_PER_PAIR * 500 ** 2 + 64 * 50 * 4000

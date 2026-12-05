@@ -115,3 +115,52 @@ def test_distance_functions_reject_the_other_matrix_class(function):
     with pytest.raises(TypeError, match="expected a"):
         function(_random_matrix(wrong, 6, 0.0, seed=0))
 
+
+def _block_case(seed, genotype):
+    rng = np.random.default_rng(seed)
+    # A third allele for haplotypes; GenotypeMatrix keeps biallelic sites.
+    hap = rng.integers(0, 2 if genotype else 3, (60, 200)).astype(np.int8)
+    hap[rng.random(hap.shape) < 0.05] = -1
+    hap[:2, :] = -1                      # rows with no call at all: NaN pairs
+    hm = HaplotypeMatrix(hap, np.arange(200, dtype=np.int64) * 10 + 1, 1, 2000)
+    return GenotypeMatrix.from_haplotype_matrix(hm) if genotype else hm
+
+
+@pytest.mark.parametrize("rows", [1, 7, 25])
+@pytest.mark.parametrize("genotype", [False, True], ids=["haplotype", "genotype"])
+def test_dist_moments_in_row_blocks_match_one_block(monkeypatch, rows, genotype):
+    # The distances of a block of rows are the same values as those rows of
+    # the whole matrix, so the moments match one block up to sum order.
+    import warnings
+    from pg_gpu import distance_stats as ds
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for seed in range(3):
+            matrix = _block_case(seed, genotype)
+            whole = ds.dist_moments(matrix)
+            monkeypatch.setattr(ds, "_dist_rows_per_block", lambda *args, **kwargs: rows)
+            split = ds.dist_moments(matrix)
+            monkeypatch.undo()
+            np.testing.assert_allclose(split, whole, rtol=1e-12, equal_nan=True,
+                                       err_msg=f"seed {seed}")
+
+
+def test_dist_moments_hold_one_block_of_rows(monkeypatch):
+    # With blocks of 200 rows, 4000 haplotypes must not hold an n x n matrix.
+    import warnings
+    import cupy as cp
+    from .conftest import PeakBytes
+    from pg_gpu import distance_stats as ds
+
+    monkeypatch.setattr(ds, "_dist_rows_per_block", lambda *args, **kwargs: 200)
+    rng = np.random.default_rng(2)
+    hap = cp.asarray(rng.integers(0, 2, (4000, 200)).astype(np.int8))
+    hm = HaplotypeMatrix(hap, cp.arange(200, dtype=cp.int64) * 10 + 1, 1, 2000)
+    cp.get_default_memory_pool().free_all_blocks()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with PeakBytes() as hook:
+            ds.dist_moments(hm)
+    # The block model plus the one-hot variant chunks; the n x n form held
+    # about 750 MB here.
+    assert hook.peak < ds._DIST_BYTES_PER_ENTRY * 200 * 4000 + 32 * 4000 * 200

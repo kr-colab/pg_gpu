@@ -653,10 +653,8 @@ Bug fixes
   memory of ``'include'``. The scatter engines keep the complete sites'
   entries of their per-site allele counts. The allele-cap filter uses the same index, so
   the kernels' input no longer needs a filtered copy either. Results do
-  not change. A request with Garud's H next to other statistics, or the
-  per-window LD and distance statistics, still builds the filtered copy,
-  and so do ``mu_sfs``, ``daf_hist`` and
-  ``het_expected`` when the allele cap drops a site.
+  not change. After an allele cap, ``mu_sfs``, ``daf_hist`` and
+  ``het_expected`` gather one block of kept sites at a time.
 * Under ``missing_data='exclude'``, with ``n_total_sites`` set and no
   chromosome bounds or mask, the fused engines and the two-population
   scatter engine took each window's share of ``n_total_sites`` over the
@@ -1188,6 +1186,34 @@ Bug fixes
   scan now carries each haplotype pair's shared length from one block of
   kept sites to the next, so it gathers one block at a time and gives
   the same scores as one scan of the whole region.
+* The windowed ``zns`` built two float64 arrays the shape of the whole
+  matrix before its window loop, under both modes: about 17 times the
+  memory of the int8 matrix. The per-window LD and distance statistics
+  (``zns``, ``omega``, ``mu_ld``, ``dist_var``, ``dist_skew``,
+  ``dist_kurt``) also read a filtered copy of the matrix under
+  ``missing_data='exclude'`` or after an allele cap. The fused engines'
+  memory check counts neither, and the chunked engine hands these
+  statistics to the single-shot one, so a large matrix could run out of
+  GPU memory. Each window now gathers only its own kept sites and builds
+  the ZnS arrays for those sites. Results do not change.
+* ``omega`` built its r^2 matrix and two 2-D prefix sums of it, about
+  120 bytes per pair of sites: about 1.8 GB for a window of 4000 sites
+  and 46 GB for 20,000. Every block sum it needs comes from per-site row
+  and column sums, so it now reads r^2 a tile at a time, sized to free
+  GPU memory. With the ``sigma_d2`` estimator (the default for a
+  ``HaplotypeMatrix``) and the ``rogers_huff`` estimator (the default
+  for a ``GenotypeMatrix``) no m x m matrix is built at all; the naive
+  ``r2`` matrix of a ``HaplotypeMatrix`` is still built whole. ``zns``
+  with ``rogers_huff`` or a ``GenotypeMatrix`` built its dosage r^2
+  matrix too, and now also reads it a tile at a time. Results change
+  only in the last bits of the sums.
+* ``dist_var``, ``dist_skew`` and ``dist_kurt`` built the whole matrix
+  of pairwise distances and five temporaries of its size, about 47 bytes
+  per pair of rows: 0.75 GB for 4000 haplotypes and about 4.7 GB for
+  10,000, in every window of a windowed scan. They now take the
+  distances a block of rows at a time, sized to free GPU memory, with a
+  second pass for the centered sums. Results change only in the last
+  bits of the sums.
 
 New warnings
 ~~~~~~~~~~~~

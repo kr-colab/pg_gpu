@@ -85,7 +85,7 @@ see = "[matrices]"
 [axes.missing_data]
 description = "'include' uses each site with the calls it has; 'exclude' keeps only sites with no missing call in the rows the statistic reads. A few functions accept other values (for example 'scale' in distance_stats)."
 values = ["include", "exclude"]
-check = "Each engine applies 'exclude' on its own: windowed_analysis._FusedSites (fused; a keep index over the complete sites, with no filtered copy of the matrix except for the per-window LD and distance statistics; mean_nsl scans the kept sites a block at a time with its state carried across blocks, selection._nsl_scores; Garud's H judges completeness over its own rows and never reads this copy; a direct call that mixes single- and two-population statistics gets one site set for each, windowed_analysis._fused_site_groups, under both modes, so completeness and the allele cap are judged over each group's own rows, with its own window ranges for the two-population kernels, windowed_analysis._pair_windows, and under 'exclude' n_variants counting the sites complete in every named population), the scatter engines (they keep the complete sites' entries of their per-site arrays, also with no copy), windowed_analysis.StatisticsComputer._n_sites (fallback), and each scalar function."
+check = "Each engine applies 'exclude' on its own: windowed_analysis._FusedSites (fused; a keep index over the complete sites, with no filtered copy of the matrix: mean_nsl scans the kept sites a block at a time with its state carried across blocks, selection._nsl_scores; the per-window LD and distance statistics gather each window's kept sites and build the ZnS indicator arrays per window, and after an allele cap _FusedSites.per_site runs on blocks of the kept sites; Garud's H judges completeness over its own rows and never reads this copy; a direct call that mixes single- and two-population statistics gets one site set for each, windowed_analysis._fused_site_groups, under both modes, so completeness and the allele cap are judged over each group's own rows, with its own window ranges for the two-population kernels, windowed_analysis._pair_windows, and under 'exclude' n_variants counting the sites complete in every named population), the scatter engines (they keep the complete sites' entries of their per-site arrays, also with no copy), windowed_analysis.StatisticsComputer._n_sites (fallback), and each scalar function."
 
 [axes.span]
 description = "The per-base denominator. HaplotypeMatrix.get_span('auto') uses the accessible-mask count, then n_total_sites, then chrom_end - chrom_start + 1 (both bounds are inclusive)."
@@ -1778,7 +1778,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "NaN when fewer than two segregating sites or no defined pair"
 parallel = ["ld_statistics._zns_from_precomputed", "windowed_analysis.windowed_statistics_fused"]
-notes = "HaplotypeMatrix 'r2'/'sigma_d2' use the tiled path; 'rogers_huff' and GenotypeMatrix use _r2_matrix_diploid."
+notes = "HaplotypeMatrix 'r2'/'sigma_d2' use the tiled path (ld_statistics._zns_tiled). 'rogers_huff' and GenotypeMatrix sum dosage r^2 tiles (ld_statistics._tile_r2_diploid through _r2_tiles and _upper_tile_marginals), with no m x m matrix; ld_statistics._r2_matrix_diploid is the one-tile case and gives the same values."
 
 [functions."ld_statistics.omega"]
 # signature: (r2_matrix_or_matrix, missing_data, estimator)
@@ -1789,7 +1789,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "NaN when fewer than five sites have a defined r^2, or no partition has a positive cross-partition LD sum"
 parallel = ["ld_statistics._tile_sigma_d2"]
-notes = "Its sigma_d2 matrix comes from ld_statistics._build_sigma_d2_matrix, which uses ld_statistics._tile_sigma_d2, the pair rule that zns uses."
+notes = "ld_statistics._omega_from_tiles takes every block sum from per-site row and column sums over r^2 tiles, so it holds one tile (ld_statistics._ld_tile_size, from free memory), not an m x m matrix. The sigma_d2 tiles come straight from ld_statistics._tile_sigma_d2, the pair rule that zns uses; the rogers_huff and GenotypeMatrix tiles from ld_statistics._tile_r2_diploid (ld_statistics._r2_tiles); the naive r2 matrix of a HaplotypeMatrix (ld_statistics._resolve_r2_matrix) is built whole and read in tiles. A site with no defined pair is dropped after the sums."
 
 [functions."ld_statistics.mu_ld"]
 # signature: (haplotype_matrix, missing_data)
@@ -2196,7 +2196,7 @@ missing_data = ["include", "exclude"]
 span = "none"
 undefined = "skips NaN pairs; with too few defined pairs (var 2, skew 3, kurt 4) NaN if some pair is NaN, else 0.0; every moment with enough pairs is exactly 0.0 when all distances are equal"
 parallel = ["windowed_analysis.windowed_statistics_fused"]
-notes = "The distance matrix stays on the device (distance_stats._diffs_matrix_gpu, which pairwise_diffs_haploid and pairwise_diffs_diploid also call). The reductions run over the whole symmetric matrix without its diagonal and are halved; the count, the sums of powers and the range come to the host in one copy. Equal distances are found by the range, not by a zero variance. The fused windowed loop calls this per window and leaves NaN only for a window with no variant."
+notes = "The distances stay on the device and come a block of rows at a time (distance_stats._pairwise_diffs_rows, rows per block from distance_stats._dist_rows_per_block), so no n x n matrix is held when the rows are many; one block is kept for the second pass when it fits. The reductions run over the rows of each pair both ways without the diagonal and are halved; the count, the sums of powers and the range come to the host in one copy. distance_stats._diffs_matrix_gpu, which pairwise_diffs_haploid and pairwise_diffs_diploid also call, builds the whole matrix from the same rows. Equal distances are found by the range, not by a zero variance. The fused windowed loop calls this per window and leaves NaN only for a window with no variant."
 
 [functions."distance_stats.dist_var"]
 # signature: (matrix, population, missing_data)

@@ -6,34 +6,27 @@ fused engines keep an index of the kept sites instead and gather through it;
 the scatter engines keep the complete sites' entries of their per-site arrays.
 """
 
-import numpy as np
+import importlib
+import warnings
+
 import cupy as cp
+import numpy as np
 import pytest
-from cupy.cuda import memory_hook
 
 from pg_gpu import HaplotypeMatrix
+
+from .conftest import PeakBytes
 from pg_gpu.windowed_analysis import (
     _TWO_POP_STATS, windowed_analysis, windowed_statistics_fused,
     windowed_statistics_fused_chunked)
 
+# pg_gpu.windowed_analysis names the function, so the module needs its path.
+wa = importlib.import_module("pg_gpu.windowed_analysis")
+
 POPS = {'a': list(range(0, 40)), 'b': list(range(40, 80))}
 
 
-class _PeakBytes(memory_hook.MemoryHook):
-    """Peak of the bytes the CuPy pool hands out while the hook is active."""
-    name = 'peak-bytes'
-
-    def __init__(self):
-        self.current = self.peak = 0
-        self._sizes = {}
-
-    def malloc_postprocess(self, **kw):
-        self._sizes[kw['mem_ptr']] = kw['mem_size']
-        self.current += kw['mem_size']
-        self.peak = max(self.peak, self.current)
-
-    def free_postprocess(self, **kw):
-        self.current -= self._sizes.pop(kw['mem_ptr'], 0)
+_PeakBytes = PeakBytes
 
 
 def _data(n_var, seed=0, missing_sites=0.1):
@@ -146,7 +139,6 @@ def test_exclude_with_allele_cap_matches_prefiltered_include(
     np.testing.assert_array_equal(got['n_variants'], expected)
 
 
-
 @pytest.mark.parametrize("engine", [windowed_statistics_fused,
                                     windowed_statistics_fused_chunked])
 @pytest.mark.parametrize("kw", [{}, {'population': 'b'}], ids=["all-rows", "one-pop"])
@@ -195,6 +187,82 @@ def test_nsl_block_fits_its_memory_budget(monkeypatch, gathers):
         selection._nsl_scores(block, n_var, n_hap, max_focal, gathers)
     outputs = 8 * (1 + max_focal) * n_var
     assert hook.peak - outputs < 0.35 * free * 1.25
+
+
+@pytest.mark.parametrize("engine", [windowed_statistics_fused,
+                                    windowed_statistics_fused_chunked])
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+def test_per_site_after_cap_in_small_blocks_matches_prefiltered(monkeypatch, engine, missing_data):
+    # After an allele cap the per-site statistics run on blocks of the kept
+    # sites; a multiallelic site in one block only must not shift the allele
+    # columns of the others.
+    monkeypatch.setattr(wa._FusedSites, "_per_site_block", lambda self: 37)
+    hap, pos = _data(2_000, seed=8)
+    hap[:3, 50] = 2             # a third allele, in the first block only
+    hap[45, 300] = 9            # over the kernels' allele capacity
+    bins = np.arange(1, 20_002, 2_000, dtype=float)
+    stats = ('daf_hist', 'mu_sfs', 'het_expected')
+    with pytest.warns(Warning):
+        got = engine(_hm(hap, pos), bins, statistics=stats, missing_data=missing_data)
+    keep = hap.max(axis=0) < 8
+    if missing_data == 'exclude':
+        keep &= ~(hap < 0).any(axis=0)
+    ref = engine(_hm(hap[:, keep], pos[keep]), bins, statistics=stats,
+                 missing_data='include')
+    for name in ref:
+        if name == 'chrom':
+            continue
+        np.testing.assert_allclose(np.asarray(got[name], dtype=float),
+                                   np.asarray(ref[name], dtype=float),
+                                   rtol=1e-12, equal_nan=True, err_msg=name)
+
+
+def test_per_site_after_cap_holds_one_block(monkeypatch):
+    # After an allele cap the per-site statistics gather one block of kept
+    # sites at a time, not a filtered copy of the matrix.
+    monkeypatch.setattr(wa._FusedSites, "_per_site_block", lambda self: 5_000)
+    hap, pos = _data(300_000)
+    bins = np.arange(1, 3_000_002, 100_000, dtype=float)
+    stats = ('mu_sfs', 'daf_hist', 'het_expected')
+
+    def peak(capped):
+        h = hap.copy()
+        if capped:
+            h[5, 1_000] = 9
+        hm = _hm(h, pos)
+        cp.get_default_memory_pool().free_all_blocks()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with _PeakBytes() as hook:
+                windowed_statistics_fused(hm, bins, statistics=stats, missing_data='include')
+        return hook.peak
+
+    extra = peak(True) - peak(False)
+    # A filtered copy would add about the whole matrix; the keep index and
+    # the kept positions add a few bytes per site, and one block its calls.
+    assert extra < 0.25 * hap.nbytes + 5_000 * hap.shape[0]
+
+
+@pytest.mark.parametrize("missing_data", ["include", "exclude"])
+@pytest.mark.parametrize("stats", [('zns',), ('mu_ld',), ('dist_var',)],
+                         ids=["zns", "mu_ld", "dist"])
+def test_per_window_statistics_hold_one_window(stats, missing_data):
+    # The per-window LD and distance statistics gather each window's kept
+    # sites; nothing they hold scales with the whole matrix, so on a matrix
+    # of 300 windows the peak stays a small part of it. ZnS's tiles cost a
+    # fixed few tens of MB, so the matrix is wide enough to dwarf them.
+    rng = np.random.default_rng(9)
+    hap = rng.integers(0, 2, (400, 300_000)).astype(np.int8)
+    hap[rng.random(hap.shape) < 1e-4] = -1
+    pos = np.arange(300_000, dtype=np.int64) * 10 + 1
+    bins = np.arange(1, 3_000_002, 10_000, dtype=float)
+    hm = HaplotypeMatrix(cp.asarray(hap), cp.asarray(pos), 1, int(pos[-1]) + 9)
+    cp.get_default_memory_pool().free_all_blocks()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with _PeakBytes() as hook:
+            windowed_statistics_fused(hm, bins, statistics=stats, missing_data=missing_data)
+    assert hook.peak < 0.5 * hap.nbytes
 
 
 def test_site_has_missing_reads_population_rows_in_blocks(monkeypatch):

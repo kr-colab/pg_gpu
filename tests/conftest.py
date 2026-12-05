@@ -249,3 +249,39 @@ def force_chunked_engine(monkeypatch, chunk):
         return engine(*args, **kwargs)
 
     monkeypatch.setattr(wa, "windowed_statistics_fused", fused)
+
+
+class PeakBytes:
+    """Context manager: the peak of the bytes the CuPy pool hands out while
+    it is active, in ``.peak``."""
+
+    def __init__(self):
+        from cupy.cuda import memory_hook
+
+        class _Hook(memory_hook.MemoryHook):
+            name = "peak-bytes"
+
+            def __init__(hook):
+                hook.current = hook.peak = 0
+                hook._sizes = {}
+
+            def malloc_postprocess(hook, **kw):
+                hook._sizes[kw["mem_ptr"]] = kw["mem_size"]
+                hook.current += kw["mem_size"]
+                hook.peak = max(hook.peak, hook.current)
+
+            def free_postprocess(hook, **kw):
+                hook.current -= hook._sizes.pop(kw["mem_ptr"], 0)
+
+        self._hook = _Hook()
+
+    @property
+    def peak(self):
+        return self._hook.peak
+
+    def __enter__(self):
+        self._hook.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._hook.__exit__(*exc)
