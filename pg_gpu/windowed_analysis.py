@@ -3666,7 +3666,8 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             population=population, pop1=pop1, pop2=pop2,
             per_base=per_base, is_accessible=is_accessible,
             _win_starts=_win_starts, _win_stops=_win_stops,
-            missing_data=orig_missing_data, chrom=chrom, _sites=sites)
+            missing_data=orig_missing_data, chrom=chrom, _sites=sites,
+            var_starts=var_starts, var_stops=var_stops)
         for k, v in extra.items():
             if k not in results:
                 results[k] = v
