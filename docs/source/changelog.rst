@@ -1228,6 +1228,13 @@ Bug fixes
   distances a block of rows at a time, sized to free GPU memory, with a
   second pass for the centered sums. Results change only in the last
   bits of the sums.
+* ``max_daf`` with ``missing_data='exclude'`` returned 0.0 instead of
+  NaN for a site with no call at all. No allele is observed in either
+  case, but it was read the same as a window with no site at all; only
+  a window that had a site should become NaN, matching the windowed
+  engines' own handling. It now checks for a site that exists but is
+  left with no complete call before the "no derived allele anywhere"
+  check, and returns NaN there.
 
 New warnings
 ~~~~~~~~~~~~

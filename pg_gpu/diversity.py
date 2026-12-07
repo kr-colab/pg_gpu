@@ -1618,6 +1618,14 @@ def max_daf(haplotype_matrix: HaplotypeMatrix,
 
     from ._memutil import allele_counts
     ac, n_valid_i = allele_counts(matrix.haplotypes)
+    # A window a site exists in but 'exclude' empties entirely -- no allele
+    # is ever observed there, same as a window with no site at all -- is
+    # undefined rather than 0.0, so this runs before the "no derived allele
+    # anywhere" check below.
+    if missing_data == 'exclude':
+        complete = n_valid_i == matrix.haplotypes.shape[0]
+        if matrix.haplotypes.shape[1] > 0 and not bool(cp.any(complete)):
+            return float('nan')
     if ac.shape[1] < 2:  # no derived alleles present anywhere
         return 0.0
     n_valid = n_valid_i.astype(cp.float64)
@@ -1626,9 +1634,6 @@ def max_daf(haplotype_matrix: HaplotypeMatrix,
     freq = ac[:, 1:].astype(cp.float64) / cp.maximum(n_valid[:, None], 1.0)
     present = ac[:, 1:] > 0
     if missing_data == 'exclude':
-        complete = n_valid_i == matrix.haplotypes.shape[0]
-        if not bool(cp.any(complete)):
-            return float('nan')
         freq = cp.where(present & complete[:, None], freq, 0.0)
     else:
         freq = cp.where(present & (n_valid_i[:, None] >= 2), freq, 0.0)
