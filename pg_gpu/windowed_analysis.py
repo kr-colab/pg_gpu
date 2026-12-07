@@ -217,7 +217,7 @@ N_DAF_BINS = 20
 
 
 def _init_window_results(haplotype_matrix, chrom, win_starts_bp, win_stops_bp,
-                         n_variants, is_accessible=None):
+                         n_variants, is_accessible=None, inclusive_end = False):
     """Canonical window prefix columns, shared by every dispatch path.
 
     Inserts ``chrom, start, end, center, n_variants, n_accessible,
@@ -231,6 +231,9 @@ def _init_window_results(haplotype_matrix, chrom, win_starts_bp, win_stops_bp,
     start = np.asarray(win_starts_bp).astype(int)
     end = np.asarray(win_stops_bp).astype(int)
     n = len(start)
+    # a snp window spans first and last variant postions, so its edges
+    # are always inclusive; bp/regions windows are right exclusive.
+    span_end = end + 1 if inclusive_end else end
     return {
         'chrom': np.repeat(chrom if chrom is not None else 1, n),
         'start': start,
@@ -238,7 +241,7 @@ def _init_window_results(haplotype_matrix, chrom, win_starts_bp, win_stops_bp,
         'center': (start + end) // 2,
         'n_variants': np.asarray(n_variants).astype(int),
         'n_accessible': _compute_window_bases(
-            haplotype_matrix, start, end, is_accessible),
+            haplotype_matrix, start, span_end, is_accessible),
         'window_id': np.arange(n, dtype=int),
     }
 
@@ -904,23 +907,29 @@ def _bp_window_grid(chrom_start, chrom_end, window_size, step_size):
     return win_starts, np.minimum(win_starts + window_size,
                                   int(chrom_end) + 1)
 
-
-def _window_variant_ranges(positions, win_starts, win_stops):
-    """Each window's contiguous variant-index range ``[start, stop)``.
-
-    ``positions`` is a sorted array, so a binary search of each window
-    bound gives the range endpoints.
-
-    Returns a pair ``(start, stop)`` of CuPy int64 arrays, each the same length
-    as ``win_starts`` (one entry per window): window ``w``'s range is
-    ``[start[w], stop[w])``.
+def _window_variant_ranges(reference, win_lo, win_hi):
+    """Each window's contiguous variant-index range ``[start, stop)``, found by
+    locating its bounds in the sorted `reference` axis:
+        - bp/regions:   reference = positions, bounds = bp window edges
+        - snp + exclude: reference = kept variant indices, bounds = raw variant indices
+        - snp w/ no exclude: bounds are already variant indices, no searchsort needed.
     """
-    pos = positions if isinstance(positions, cp.ndarray) else cp.asarray(positions)
-    ws = cp.asarray(win_starts, dtype=cp.float64)
-    we = cp.asarray(win_stops, dtype=cp.float64)
-    start = cp.searchsorted(pos, ws, side='left').astype(cp.int64)
-    stop = cp.searchsorted(pos, we, side='left').astype(cp.int64)
+    if reference is None:
+        return cp.asarray(win_lo, dtype=cp.int64), cp.asarray(win_hi, dtype=cp.int64)
+    ref = reference if isinstance(reference, cp.ndarray) else cp.asarray(reference)
+    wlo = win_lo if isinstance(win_lo, cp.ndarray) else cp.asarray(win_lo, dtype=ref.dtype)
+    whi = win_hi if isinstance(win_hi, cp.ndarray) else cp.asarray(win_hi, dtype=ref.dtype)
+    start = cp.searchsorted(ref, wlo, side='left').astype(cp.int64)
+    stop = cp.searchsorted(ref, whi, side='left').astype(cp.int64)
     return start, stop
+
+def _keep_indices_and_positions(mask, positions):
+    """Kept sites' raw indices (sorted int32) or None when every site is kept and positions indexed by kept sites.
+    """
+    if mask is None or bool(mask.all()):
+        return None, positions
+    keep = cp.where(mask)[0].astype(cp.int32)
+    return keep, positions[keep]
 
 
 class _WindowAccumulator:
@@ -937,9 +946,11 @@ class _WindowAccumulator:
     found on its own.
     """
 
-    def __init__(self, positions, win_starts, win_stops):
+    def __init__(self, reference, win_lo, win_hi):
+        """Each window's variant-index range found by locating its bounds in the
+        sorted reference axis. See _window_variant_ranges docstring."""
         self.start, self.stop = _window_variant_ranges(
-            positions, win_starts, win_stops)
+            reference, win_lo, win_hi)
         self.n_windows = int(self.start.shape[0])
 
     def counts(self):
@@ -1009,8 +1020,15 @@ class _WindowAccumulator:
             np.maximum.at(out, win_idx, vals[var_idx])
         return out
 
-def _windows_emptied_by_exclude(pre_positions, post_windows, win_starts, win_stops):
-    pre_windows = _WindowAccumulator(pre_positions, win_starts, win_stops)
+def _windows_emptied_by_exclude(pre_positions, post_windows, win_starts = None, win_stops = None, var_starts = None, var_stops = None):
+    """Returns a boolean array indicating whether a window was completely emptied by
+    excluding missing data. In the case of snp windows, use ``var_starts`` and ``var_stops``, which must be the raw start/stop indices before data was excluded.
+    Use ``win_starts``/``win_stops`` for bp and regions windows.
+    """
+    if var_starts is not None:
+        pre_windows = _WindowAccumulator(None, var_starts, var_stops)
+    else:
+        pre_windows = _WindowAccumulator(pre_positions, win_starts, win_stops)
     return ((pre_windows.counts() > 0) & (post_windows.counts() == 0)).get()
 
 def _achaz_coeffs_per_window(uniq_n, inv_idx, w1, w2):
@@ -1035,7 +1053,8 @@ def _achaz_coeffs_per_window(uniq_n, inv_idx, w1, w2):
 def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
                               statistics, populations, missing_data,
                               span_normalize, chrom=None,
-                              win_starts=None, win_stops=None):
+                              win_starts=None, win_stops=None,
+                              var_starts=None, var_stops=None):
     """Compute windowed theta estimators via scatter-add on GPU.
 
     Uses per-allele counts (``allele_counts``) + per-variant contributions
@@ -1057,18 +1076,14 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     else:
         matrix = haplotype_matrix
 
-    # Anchor the window grid before any missing-data filtering: a matrix
-    # without chromosome bounds falls back to its variant hull, which
-    # moves when a terminal site is incomplete, handing every statistic
-    # in a mixed request its own grid.
-    pos_cpu = cp.asnumpy(matrix.positions)
-    chrom_start, chrom_end = _bp_grid_bounds(matrix, pos_cpu)
-    if chrom_end < chrom_start:
-        return pd.DataFrame()
+    # Capture the full positions for per-window membership;
+    # preserve pre-exclude for the emptied-window check below.
+    pos_gpu = matrix.positions
+    pos_gpu_pre_exclude = pos_gpu
+    keep = None
 
     from .diversity import _prepare_allele_counts, _ac_contribution
     ac, n_valid, n_hap = _prepare_allele_counts(matrix)
-    pos_cpu_pre_exclude = pos_cpu
     if missing_data == 'exclude':
         # This engine reads the matrix only through its per-site allele
         # counts, so 'exclude' keeps the counts of the complete sites and
@@ -1077,9 +1092,9 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
         # (as on the include path), so an eager all-missing region and a
         # streaming empty chunk both yield dense windows.
         complete = n_valid == n_hap
-        if not bool(complete.all()):
-            ac, n_valid = ac[complete], n_valid[complete]
-            pos_cpu = pos_cpu[complete.get()]
+        keep, pos_gpu = _keep_indices_and_positions(complete, pos_gpu)
+        if keep is not None:
+            ac, n_valid = ac[keep], n_valid[keep]
         all_complete = True
     else:
         all_complete = cp.all(n_valid == n_hap)
@@ -1090,22 +1105,35 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     alleles_present = (ac > 0).sum(axis=1)
     mut = cp.where(has_data, cp.maximum(alleles_present - 1, 0), 0).astype(cp.float64)
 
-    if win_starts is None:
-        win_starts, win_stops = _bp_window_grid(
-            chrom_start, chrom_end, window_size, step_size)
-    n_windows = len(win_starts)
     # Each window's per-variant sum is a prefix-sum range query over its
-    # contiguous variant range (the shared membership rule), so overlapping or
+    # contiguous variant range, so overlapping or
     # unordered windows accumulate a variant into every window covering it
     # without replicating it across candidate windows.
-    windows = _WindowAccumulator(pos_cpu, win_starts, win_stops)
+    if var_starts is not None:
+        # For snp windows. Remap var_starts/var_stops if missing data was removed.
+        windows = _WindowAccumulator(keep, var_starts, var_stops)
+    else:
+        # for bp or region windows
+        if win_starts is None or win_stops is None:
+            # Direct engine calls (e.g. tests) skip the dispatch's grid
+            # construction, so build the bp grid here. TODO: remove once the
+            # tests route through windowed_analysis instead of calling the
+            # engines directly (see PR / future test-migration issue).
+            chrom_start, chrom_end = _bp_grid_bounds(
+                haplotype_matrix, haplotype_matrix.positions)
+            win_starts, win_stops = _bp_window_grid(
+                chrom_start, chrom_end, window_size, step_size)
+        windows = _WindowAccumulator(pos_gpu, win_starts, win_stops)
+
+    n_windows = len(win_starts)
     scatter_sum = windows.sum
 
     # Compute requested per-variant contributions and scatter
     n_variants_per_window = windows.counts().get()
     results = _init_window_results(
         haplotype_matrix, chrom, win_starts, win_stops,
-        n_variants=n_variants_per_window)
+        n_variants=n_variants_per_window,
+        inclusive_end = True if var_starts is not None else False)
 
     spans, zero_span = _scatter_spans(results['n_accessible'], span_normalize)
 
@@ -1116,7 +1144,8 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
     excluded_to_empty = None
     if missing_data == 'exclude' and (stats_set & (_RATE_STATS | {'max_daf'})):
         excluded_to_empty = _windows_emptied_by_exclude(
-            pos_cpu_pre_exclude, windows, win_starts, win_stops)
+            pos_gpu_pre_exclude, windows, win_starts, win_stops,
+            var_starts=var_starts, var_stops=var_stops)
 
     # Determine which theta estimators are needed as intermediates
     needs = {
@@ -1216,7 +1245,8 @@ def _windowed_thetas_scatter(haplotype_matrix, window_size, step_size,
 def _windowed_twopop_scatter(haplotype_matrix, window_size, step_size,
                               statistics, populations, missing_data,
                               span_normalize, chrom=None,
-                              win_starts=None, win_stops=None):
+                              win_starts=None, win_stops=None,
+                              var_starts=None, var_stops=None):
     """Compute windowed two-population stats via scatter-add on GPU.
 
     Same pattern as _windowed_thetas_scatter but for fst, fst_wc, dxy, da,
@@ -1244,16 +1274,13 @@ def _windowed_twopop_scatter(haplotype_matrix, window_size, step_size,
 
     # Anchor the window grid before any missing-data filtering, so this
     # engine tiles the same grid as every other statistic in the request.
-    pos_cpu = cp.asnumpy(haplotype_matrix.positions)
-    chrom_start, chrom_end = _bp_grid_bounds(haplotype_matrix, pos_cpu)
-    if chrom_end < chrom_start:
-        return pd.DataFrame()
+    pos_gpu = haplotype_matrix.positions
+    pos_gpu_pre_exclude = pos_gpu
+    keep = None
 
     hap1 = mat1.haplotypes
     hap2 = mat2.haplotypes
 
-    pos_cpu_pre_exclude = pos_cpu
-    complete = None
     if missing_data == 'exclude':
         # This engine reads the populations only through per-site arrays,
         # so 'exclude' keeps the entries of the sites complete in both
@@ -1261,32 +1288,42 @@ def _windowed_twopop_scatter(haplotype_matrix, window_size, step_size,
         # even when no site is complete, so empty windows render as 0/NaN
         # rows instead of vanishing (mirrors the single-pop engine).
         complete = ~(column_has_missing(hap1) | column_has_missing(hap2))
-        if bool(complete.all()):
-            complete = None
-        else:
-            pos_cpu = pos_cpu[complete.get()]
+        keep, pos_gpu = _keep_indices_and_positions(complete, pos_gpu)
 
     def kept(*per_site):
         """The complete sites' entries of per-site arrays."""
-        if complete is None:
+        if keep is None:
             return per_site
-        return tuple(v[complete] for v in per_site)
+        return tuple(v[keep] for v in per_site)
 
-    if win_starts is None:
-        win_starts, win_stops = _bp_window_grid(
-            chrom_start, chrom_end, window_size, step_size)
-    n_windows = len(win_starts)
     # Same shared membership rule as the single-pop engine: each window's
     # per-site sum is a prefix-sum range query over its contiguous variant
     # range, so overlapping or unordered windows need no replicated-index
     # scatter.
-    windows = _WindowAccumulator(pos_cpu, win_starts, win_stops)
+    if var_starts is not None:
+        # for snp windows. Remap var_starts/var_stops if missing data was removed.
+        windows = _WindowAccumulator(keep, var_starts, var_stops)
+    else:
+        # for bp or region windows
+        if win_starts is None or win_stops is None:
+            # Direct engine calls (e.g. tests) skip the dispatch's grid
+            # construction, so build the bp grid here. TODO: remove once the
+            # tests route through windowed_analysis instead of calling the
+            # engines directly (see PR / future test-migration issue).
+            chrom_start, chrom_end = _bp_grid_bounds(
+                haplotype_matrix, haplotype_matrix.positions)
+            win_starts, win_stops = _bp_window_grid(
+                chrom_start, chrom_end, window_size, step_size)
+        windows = _WindowAccumulator(pos_gpu, win_starts, win_stops)
+
+    n_windows = len(win_starts)
     scatter_sum = windows.sum
     n_variants_per_window = windows.counts().get()
 
     results = _init_window_results(
         haplotype_matrix, chrom, win_starts, win_stops,
-        n_variants=n_variants_per_window)
+        n_variants=n_variants_per_window,
+        inclusive_end = True if var_starts is not None else False)
 
     spans, zero_span = _scatter_spans(results['n_accessible'], span_normalize)
 
@@ -1294,8 +1331,11 @@ def _windowed_twopop_scatter(haplotype_matrix, window_size, step_size,
     # dxy/da; one with no variant to begin with stays 0.0.
     excluded_to_empty = None
     if missing_data == 'exclude' and (stats_set & {'dxy', 'da'}):
+        # win_starts/win_stops are anchored before missing data exclusion
+        # for snp windows (var_starts/var_stops != None)
         excluded_to_empty = _windows_emptied_by_exclude(
-            pos_cpu_pre_exclude, windows, win_starts, win_stops)
+            pos_gpu_pre_exclude, windows, win_starts, win_stops,
+            var_starts=var_starts, var_stops=var_stops)
 
     # Compute per-site components (single pass over the data). Only needed
     # for the gamete statistics, not a pure fst_wc request. dxy and the
@@ -1742,6 +1782,8 @@ def _windowed_per_population(haplotype_matrix, statistics, populations,
     statistic's own sites. Under 'exclude' it counts the sites that are
     complete in every named population; under 'include', every site.
     """
+    var_starts = dispatch.pop('var_starts')
+    var_stops = dispatch.pop('var_stops')
     def run(stats, pops):
         return _windowed_analysis(
             haplotype_matrix, statistics=stats, populations=pops,
@@ -1772,13 +1814,16 @@ def _windowed_per_population(haplotype_matrix, statistics, populations,
     # The rows were checked by position, so join them by position too.
     out = pd.concat([part.reset_index(drop=True) for part in parts], axis=1)
 
-    windows = _WindowAccumulator(
-        cp.asarray(haplotype_matrix.positions),
-        cp.asarray(out['start'].to_numpy(), dtype=cp.float64),
-        cp.asarray(out['end'].to_numpy(), dtype=cp.float64))
-    incomplete = (haplotype_matrix._site_has_missing(populations)
-                  if missing_data == 'exclude' else None)
-    out['n_variants'] = _window_site_counts(windows, incomplete).get().astype(int)
+    complete = ~haplotype_matrix._site_has_missing(populations) if missing_data == 'exclude' else None
+    keep, positions = _keep_indices_and_positions(complete, haplotype_matrix.positions)
+
+    w_args = ((positions,
+               cp.asarray(out['start'].to_numpy()),
+               cp.asarray(out['end'].to_numpy()))
+               if var_starts is None else (keep, var_starts, var_stops))
+
+    windows = _WindowAccumulator(*w_args)
+    out['n_variants'] = windows.counts().get().astype(int)
     return out
 
 
@@ -1881,60 +1926,75 @@ def _windowed_analysis(haplotype_matrix: HaplotypeMatrix,
         return result
 
     requested = set(statistics)
-
+    positions = haplotype_matrix.positions
+    chrom_start, chrom_end = _bp_grid_bounds(haplotype_matrix, positions)
+    if chrom_end < chrom_start:
+        return pd.DataFrame()
     # Explicit window bounds for region windows, shared by the scatter and
     # fused engines (bp grids are built per engine from window_size/step_size,
     # so win_starts/win_stops stay None there). Each window's variant range is
     # found on its own, so the scatter engine now serves regions too, the same
     # dispatch rules as bp.
-    win_starts = win_stops = None
+    bp_bins = var_starts = var_stops = None
     if window_type == 'regions':
         regions = kwargs.get('regions')
         if regions is None:
             raise ValueError("Regions must be provided for region window type")
         win_starts = np.asarray(regions['start'], dtype=np.float64)
         win_stops = np.asarray(regions['end'], dtype=np.float64)
-        if len(win_starts) == 0:
+    elif window_type == 'bp':
+        # Build window start/stop arrays (supports overlapping windows)
+        win_starts, win_stops = _bp_window_grid(
+            chrom_start, chrom_end, window_size, step_size)
+        bp_bins = np.concatenate([win_starts, win_stops[-1:]])
+    elif window_type == 'snp':
+        n_unfiltered = len(positions)
+        var_starts = cp.arange(0, n_unfiltered - window_size + 1, step_size)
+        var_stops = var_starts + window_size
+        # win_starts/win_stops are host window metadata (bp positions) for the
+        # result frame. A snp window's 'end' is its last variant's position,
+        # inclusive (matching the fallback), so index var_stops - 1 -- never
+        # var_stops, which can be n_unfiltered and run off the end.
+        pos_np = cp.asnumpy(positions)
+        win_starts = pos_np[var_starts.get()]
+        win_stops = pos_np[var_stops.get() - 1]
+
+    if len(win_starts) == 0:
             return pd.DataFrame()
 
     # With two or more populations, each single-population statistic is
-    # computed for each of them. snp windows go to the per-window fallback,
-    # which does that itself.
+    # computed for each of them.
     # A request with no statistic left (n_variants alone) goes this way too,
     # for its n_variants column.
-    if (window_type in ('bp', 'regions') and len(populations or []) >= 2
-            and (not statistics or any(_is_per_population(s) for s in statistics))):
+    if (len(populations or []) >= 2 and (not statistics or any(_is_per_population(s) for s in statistics))):
         return _windowed_per_population(
             haplotype_matrix, statistics, populations, missing_data,
             window_size=window_size, step_size=step_size,
             span_normalize=span_normalize, chrom=chrom,
-            window_type=window_type, **kwargs)
+            window_type=window_type, var_starts=var_starts, var_stops=var_stops, **kwargs)
 
-    if window_type in ('bp', 'regions'):
-        # Pure single-pop request
-        if requested <= _SCATTER_SINGLE_STATS and len(populations or []) <= 1:
-            result = _windowed_thetas_scatter(
-                haplotype_matrix, window_size, step_size,
-                statistics, populations, missing_data, span_normalize,
-                chrom=chrom, win_starts=win_starts, win_stops=win_stops)
-            if result is not None:
-                return result
+    # Pure single-pop request
+    if requested <= _SCATTER_SINGLE_STATS and len(populations or []) <= 1:
+        result = _windowed_thetas_scatter(
+            haplotype_matrix, window_size, step_size,
+            statistics, populations, missing_data, span_normalize,
+            chrom=chrom, win_starts=win_starts, win_stops=win_stops,
+            var_starts=var_starts, var_stops=var_stops)
+        if result is not None:
+            return result
 
-        # Pure two-pop request
-        if requested <= _TWO_POP_STATS and len(populations or []) == 2:
-            result = _windowed_twopop_scatter(
-                haplotype_matrix, window_size, step_size,
-                statistics, populations, missing_data, span_normalize,
-                chrom=chrom, win_starts=win_starts, win_stops=win_stops)
-            if result is not None:
-                return result
+    # Pure two-pop request
+    if requested <= _TWO_POP_STATS and len(populations or []) == 2:
+        result = _windowed_twopop_scatter(
+            haplotype_matrix, window_size, step_size,
+            statistics, populations, missing_data, span_normalize,
+            chrom=chrom, win_starts=win_starts, win_stops=win_stops,
+            var_starts=var_starts, var_stops=var_stops)
+        if result is not None:
+            return result
 
     # Fused CUDA kernel path for more complex stat combinations.
     can_fuse = (requested <= _FUSED_STATS
-                # The fused engine tiles bp grids and custom regions; snp
-                # windows are variant-index ranges that only the per-window
-                # fallback builds, so they must skip the fused path.
-                and window_type in ('bp', 'regions')
                 # A two-population statistic with anything other than exactly
                 # two populations must not reach the fused engine, which
                 # computes the first pair only and names the column after the
@@ -1946,24 +2006,6 @@ def _windowed_analysis(haplotype_matrix: HaplotypeMatrix,
     if can_fuse:
         if haplotype_matrix.device == 'CPU':
             haplotype_matrix.transfer_to_gpu()
-        positions = haplotype_matrix.positions
-        if hasattr(positions, 'get'):
-            positions = positions.get()
-        positions = np.asarray(positions)
-
-        if window_type == 'regions':
-            # win_starts / win_stops were extracted from the regions above.
-            bp_bins = None
-        else:
-            chrom_start, chrom_end = _bp_grid_bounds(haplotype_matrix, positions)
-
-            # Build window start/stop arrays (supports overlapping windows)
-            win_starts, win_stops = _bp_window_grid(
-                chrom_start, chrom_end, window_size, step_size)
-            bp_bins = np.concatenate([win_starts, win_stops[-1:]])
-
-        if len(win_starts) == 0:
-            return pd.DataFrame()
 
         pop1 = populations[0] if populations else None
         pop2 = populations[1] if populations and len(populations) >= 2 else None
@@ -1992,6 +2034,8 @@ def _windowed_analysis(haplotype_matrix: HaplotypeMatrix,
             _win_stops=win_stops,
             missing_data=missing_data,
             chrom=chrom,
+            var_starts=var_starts,
+            var_stops=var_stops,
         )
         return pd.DataFrame(result_dict)
 
@@ -2682,11 +2726,8 @@ class _FusedSites:
         positions = self.rows.positions
         if not isinstance(positions, cp.ndarray):
             positions = cp.asarray(positions)
-        self.keep = None
-        if keep_mask is not None and not bool(keep_mask.all()):
-            # int32 is enough: the kernels take the variant count as an int32.
-            self.keep = cp.where(keep_mask)[0].astype(cp.int32)
-            positions = positions[self.keep]
+        # keep is None when keep_mask is None or bool(keep_mask.all())
+        self.keep, positions = _keep_indices_and_positions(keep_mask, positions)
         self.positions = positions
 
     def columns(self, start=None, stop=None):
@@ -2774,22 +2815,38 @@ def _fused_site_groups(haplotype_matrix, missing_data, statistics,
 
 
 def _pair_windows(haplotype_matrix, pair, statistics, results, populations,
-                  orig_missing_data, orig_positions, ws_gpu, we_gpu):
+                  orig_missing_data, orig_positions, ws_gpu, we_gpu,
+                  var_starts=None, var_stops=None):
     """Window ranges, rescale counts and emptied-window mask for the
     two-population kernels on their own site set ``pair``.
+
+    Each window's membership is found the same way the single-population path
+    finds it: from the variant-index ranges for snp windows (remapped onto the
+    pair's kept sites), from the bp bounds otherwise -- so a two-population
+    statistic does not change when single-population ones join the request.
 
     Under 'exclude' it also sets ``results['n_variants']`` to the sites
     complete in every named population, the rule ``windowed_analysis`` uses
     when it splits a request.
     """
-    windows = _WindowAccumulator(pair.positions, ws_gpu, we_gpu)
+    if var_starts is not None:
+        windows = _WindowAccumulator(pair.keep, var_starts, var_stops)
+    else:
+        windows = _WindowAccumulator(pair.positions, ws_gpu, we_gpu)
     counts = _window_site_counts(windows, pair.incomplete()).get()
     emptied = None
     if orig_missing_data == 'exclude':
         if set(statistics) & {'dxy', 'da'}:
             emptied = _windows_emptied_by_exclude(orig_positions, windows,
-                                                  ws_gpu, we_gpu)
-        named = _WindowAccumulator(orig_positions, ws_gpu, we_gpu)
+                                                  ws_gpu, we_gpu,
+                                                  var_starts=var_starts,
+                                                  var_stops=var_stops)
+        # n_variants counts the sites complete in every named population over
+        # the unfiltered sites, ignoring the allele cap: snp windows index
+        # those sites directly (reference None), bp windows locate them by bp.
+        named = (_WindowAccumulator(None, var_starts, var_stops)
+                 if var_starts is not None
+                 else _WindowAccumulator(orig_positions, ws_gpu, we_gpu))
         results['n_variants'] = _window_site_counts(
             named, haplotype_matrix._site_has_missing(
                 [pop for pop in populations if pop is not None])).get().astype(int)
@@ -2810,7 +2867,9 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
                               _win_stops=None,
                               missing_data='include',
                               chrom=None,
-                              _sites=None):
+                              _sites=None,
+                              var_starts=None,
+                              var_stops=None):
     """GPU-native windowed statistics using fused CUDA kernels.
 
     One kernel launch processes ALL windows in parallel. Each thread block
@@ -2890,6 +2949,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     positions = sites.positions
     two_pop_requested = bool(_TWO_POP_STATS & set(statistics))
     n_total_var = int(positions.shape[0])
+    keep = sites.keep
 
     # Window bounds in bp: either explicit start/stop arrays (overlapping bp
     # grids and custom regions) or contiguous bp bin edges.
@@ -2904,10 +2964,13 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         raise ValueError('bp_bins and _win_starts/_win_stops must not both be None.')
 
     # One membership rule for every window family: each window's contiguous
-    # variant range, and the per-window reductions over it. win_start/win_stop
+    # variant range, and the per-window reductions over it. range_start/range_stop
     # feed the fused kernels; the per-site stats use the accumulator's methods.
-    windows = _WindowAccumulator(positions, ws_gpu, we_gpu)
-    win_start, win_stop = windows.start, windows.stop
+    if var_starts is not None:
+        windows = _WindowAccumulator(keep, var_starts, var_stops)
+    else:
+        windows = _WindowAccumulator(positions, ws_gpu, we_gpu)
+    range_start, range_stop = windows.start, windows.stop
     n_windows = windows.n_windows
 
     # A window that lost every site to 'exclude' is undefined (NaN) for the
@@ -2916,7 +2979,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     if orig_missing_data == 'exclude' and (
             set(statistics) & (_RATE_STATS | {'dxy', 'da', 'max_daf'})):
         excluded_to_empty = _windows_emptied_by_exclude(
-            orig_positions_gpu, windows, ws_gpu, we_gpu)
+            orig_positions_gpu, windows, ws_gpu, we_gpu, var_starts=var_starts, var_stops=var_stops)
     ws_cpu = ws_gpu.get() if hasattr(ws_gpu, 'get') else ws_gpu
     we_cpu = we_gpu.get() if hasattr(we_gpu, 'get') else we_gpu
     # Raw variant-index span is the fallback n_variants; single-pop kernels
@@ -2924,7 +2987,8 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     n_variants_raw = _window_site_counts(windows, sites.incomplete()).get()
     results = _init_window_results(
         haplotype_matrix, chrom, ws_cpu, we_cpu, n_variants=n_variants_raw,
-        is_accessible=is_accessible)
+        is_accessible=is_accessible,
+        inclusive_end = True if var_starts is not None else False)
     window_bases = results['n_accessible']
 
     # single-pop stats via fused kernel
@@ -2945,7 +3009,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
         _fused_windowed_kernel_v2(
             (grid,), (block,),
-            (hap, win_start, win_stop,
+            (hap, range_start, range_stop,
              np.int32(n_hap), np.int32(n_total_var), np.int32(n_windows),
              a1_inv_table, *outs))
 
@@ -2966,7 +3030,8 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
             p_windows, p_counts, p_emptied = _pair_windows(
                 haplotype_matrix, pair, statistics, results,
                 [population, pop1, pop2], orig_missing_data,
-                orig_positions_gpu, ws_gpu, we_gpu)
+                orig_positions_gpu, ws_gpu, we_gpu,
+                var_starts=var_starts, var_stops=var_stops)
         p_win_start, p_win_stop = p_windows.start, p_windows.stop
         p_n_var = int(pair.positions.shape[0])
         if 'fst_wc' in statistics:
@@ -3064,11 +3129,13 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     # Garud's H: exact per-window haplotype hashing, batched to GPU memory.
     if any(s in statistics for s in _FUSED_GARUD_STATS):
         if sites.keep is None:
-            garud_win_start, garud_win_stop = win_start, win_stop
+            garud_win_start, garud_win_stop = range_start, range_stop
         else:
-            # win_start/win_stop index sites.positions, a subset of
-            # sites.rows.positions with non-contiguous kept indices.
-            garud_windows = _WindowAccumulator(sites.rows.positions, ws_gpu, we_gpu)
+            # range_start/range_stop index sites.position, a subset of
+            # sites.rows.positions with non-contiguous kept indices, or
+            # keep, the kept variant indices.
+            gac_args = (None, var_starts, var_stops) if var_starts is not None else (sites.rows.positions, ws_gpu, we_gpu)
+            garud_windows = _WindowAccumulator(*gac_args)
             garud_win_start, garud_win_stop = garud_windows.start, garud_windows.stop
         # sites.rows/orig_missing_data, not sites.matrix/missing_data: Garud
         # judges completeness over its own population, not the rest of the
@@ -3077,8 +3144,8 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
                                statistics, results, missing_data=orig_missing_data)
 
     # Per-site stats binned into windows. A variant belongs to window w iff
-    # ws[w] <= pos < we[w] -- the same right-open variant range win_start /
-    # win_stop and n_variants use -- so each is a prefix-sum range query over
+    # ws[w] <= pos < we[w] -- the same right-open variant range range_start /
+    # range_stop and n_variants use -- so each is a prefix-sum range query over
     # the window's range (``windows``), correct under overlap and for unordered
     # or nested regions alike without any per-(variant, window) membership.
 
@@ -3124,7 +3191,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
 
     # SNP distance stats per window
     if not _SNP_DIST_STATS.isdisjoint(statistics):
-        ws_np, we_np = win_start.get(), win_stop.get()
+        ws_np, we_np = range_start.get(), range_stop.get()
         pos_cpu = positions.get() if hasattr(positions, 'get') else np.asarray(positions)
         sd_mean = np.full(n_windows, np.nan)
         sd_var = np.full(n_windows, np.nan)
@@ -3205,7 +3272,7 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
     if perwin_stats:
         from . import ld_statistics
         from . import distance_stats
-        ws_np, we_np = win_start.get(), win_stop.get()
+        ws_np, we_np = range_start.get(), range_stop.get()
         # These blocks slice the kept sites by window range, and ZnS builds
         # arrays the size of the matrix, so they read the filtered copy.
         matrix = sites.matrix
@@ -3294,7 +3361,9 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
                                       _win_starts=None,
                                       _win_stops=None,
                                       missing_data='include',
-                                      chrom=None):
+                                      chrom=None,
+                                      var_starts=None,
+                                      var_stops=None):
     """Chunked fused windowed statistics for data too large for a single pass.
 
     Depends on haplotype phase when a phase-dependent statistic is requested;
@@ -3329,6 +3398,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
     positions = sites.positions
     two_pop_requested = bool(_TWO_POP_STATS & set(statistics))
     n_total_var = int(positions.shape[0])
+    keep = sites.keep
 
     # Window ranges (same membership rule as non-chunked)
     if _win_starts is not None and _win_stops is not None:
@@ -3341,8 +3411,11 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
     else:
         raise ValueError('bp_bins and _win_starts/_win_stops must not both be None.')
 
-    windows = _WindowAccumulator(positions, ws_gpu, we_gpu)
-    win_start, win_stop = windows.start, windows.stop
+    if var_starts is not None:
+        windows = _WindowAccumulator(keep, var_starts, var_stops)
+    else:
+        windows = _WindowAccumulator(positions, ws_gpu, we_gpu)
+    range_start, range_stop = windows.start, windows.stop
     n_windows = windows.n_windows
 
     # A window that lost every site to 'exclude' is undefined (NaN) for the
@@ -3351,7 +3424,7 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
     if orig_missing_data == 'exclude' and (
             set(statistics) & (_RATE_STATS | {'dxy', 'da', 'max_daf'})):
         excluded_to_empty = _windows_emptied_by_exclude(
-            orig_positions_gpu, windows, ws_gpu, we_gpu)
+            orig_positions_gpu, windows, ws_gpu, we_gpu, var_starts=var_starts, var_stops=var_stops)
 
     ws_cpu = ws_gpu.get() if hasattr(ws_gpu, 'get') else ws_gpu
     we_cpu = we_gpu.get() if hasattr(we_gpu, 'get') else we_gpu
@@ -3360,13 +3433,13 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
     n_variants_raw = _window_site_counts(windows, sites.incomplete()).get()
     results = _init_window_results(
         haplotype_matrix, chrom, ws_cpu, we_cpu, n_variants=n_variants_raw,
-        is_accessible=is_accessible)
+        is_accessible=is_accessible, inclusive_end = True if var_starts is not None else False)
     window_bases = results['n_accessible']
 
     # Determine chunk size
     chunk_size = estimate_fused_chunk_size(n_hap)
     # Ensure chunk is at least large enough for the largest window
-    max_win_variants = int((win_stop - win_start).max().get()) if n_windows > 0 else 0
+    max_win_variants = int((range_stop - range_start).max().get()) if n_windows > 0 else 0
     chunk_size = max(chunk_size, max_win_variants + 1)
 
     # ── Single-pop stats via chunked fused kernel ────────────────────────
@@ -3383,14 +3456,14 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             c_end = min(c_start + chunk_size, n_total_var)
 
             # Find windows overlapping this chunk
-            overlap = (win_start < c_end) & (win_stop > c_start)
+            overlap = (range_start < c_end) & (range_stop > c_start)
             w_idx = cp.where(overlap)[0]
             if len(w_idx) == 0:
                 continue
 
             # Clip window ranges to chunk boundaries
-            clipped_start = cp.maximum(win_start[w_idx], c_start) - c_start
-            clipped_stop = cp.minimum(win_stop[w_idx], c_end) - c_start
+            clipped_start = cp.maximum(range_start[w_idx], c_start) - c_start
+            clipped_stop = cp.minimum(range_stop[w_idx], c_end) - c_start
             n_overlap = len(w_idx)
 
             # Transpose chunk
@@ -3430,7 +3503,8 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             p_windows, p_counts, p_emptied = _pair_windows(
                 haplotype_matrix, pair, statistics, results,
                 [population, pop1, pop2], orig_missing_data,
-                orig_positions_gpu, ws_gpu, we_gpu)
+                orig_positions_gpu, ws_gpu, we_gpu,
+                var_starts=var_starts, var_stops=var_stops)
         p_win_start, p_win_stop = p_windows.start, p_windows.stop
         p_n_var = int(pair.positions.shape[0])
         p_max_win = (int((p_win_stop - p_win_start).max().get())
@@ -3592,7 +3666,8 @@ def windowed_statistics_fused_chunked(haplotype_matrix: HaplotypeMatrix,
             population=population, pop1=pop1, pop2=pop2,
             per_base=per_base, is_accessible=is_accessible,
             _win_starts=_win_starts, _win_stops=_win_stops,
-            missing_data=orig_missing_data, chrom=chrom, _sites=sites)
+            missing_data=orig_missing_data, chrom=chrom, _sites=sites,
+            var_starts=var_starts, var_stops=var_stops)
         for k, v in extra.items():
             if k not in results:
                 results[k] = v

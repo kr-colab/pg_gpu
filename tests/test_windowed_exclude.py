@@ -17,7 +17,7 @@ from pg_gpu.windowed_analysis import (
     windowed_analysis, windowed_statistics_fused, windowed_statistics_fused_chunked,
 )
 
-from .conftest import founder_haplotypes, simulate_hm
+from .conftest import founder_haplotypes, simulate_hm, snp_window_args
 
 N_HAP, N_VAR, SPACING, WIN = 60, 600, 10, 1500
 POPS = {"p1": list(range(30)), "p2": list(range(30, 60))}
@@ -236,18 +236,26 @@ def test_direct_engines_count_complete_sites_for_garud_only(case, engine):
     np.testing.assert_allclose(got["garud_h1"], ref["garud_h1"], rtol=1e-12)
 
 
+@pytest.mark.parametrize("window_type", ["bp", "snp"])
 @pytest.mark.parametrize("population", ["p1", None], ids=["p1", "all-rows"])
 @pytest.mark.parametrize("engine", [windowed_statistics_fused, windowed_statistics_fused_chunked])
-def test_direct_engines_give_each_group_its_own_sites(case, engine, population, monkeypatch):
+def test_direct_engines_give_each_group_its_own_sites(case, engine, population,
+                                                      window_type, monkeypatch):
     # In one direct call, the single-population statistics judge completeness
     # over their own rows and the two-population ones over pop1 and pop2, so
     # neither changes when the other joins the request. Site 7 is complete
-    # for p1 only. Small chunks make the chunked engine split the data.
+    # for p1 only. Small chunks make the chunked engine split the data. The
+    # same holds whether the windows come from bp edges or snp variant-index
+    # ranges (anchored on the unfiltered sites, remapped onto the kept ones).
     monkeypatch.setattr("pg_gpu._memutil.estimate_fused_chunk_size",
                         lambda n, memory_fraction=0.35: 100)
     hap, _, _ = case
     hm = _hm(hap, POPS)
-    kw = dict(bp_bins=np.arange(0, N_VAR * SPACING + 1, WIN), missing_data="exclude")
+    if window_type == "bp":
+        win = dict(bp_bins=np.arange(0, N_VAR * SPACING + 1, WIN))
+    else:
+        win = snp_window_args(hm.positions, window_size=100, step_size=100)
+    kw = dict(missing_data="exclude", **win)
     single = ("pi", "theta_w", "tajimas_d", "het_expected", "zns")
     pair = ("fst", "dxy", "da")
     mixed = engine(hm, statistics=single + pair, population=population,
@@ -259,8 +267,14 @@ def test_direct_engines_give_each_group_its_own_sites(case, engine, population, 
                                    np.asarray(ref[s], dtype=np.float64),
                                    rtol=1e-12, equal_nan=True, err_msg=s)
     # One count for the row: the sites complete in every named population.
-    complete = hm.exclude_missing_sites(populations=["p1", "p2"])
-    expected = [complete.get_subset_from_range(lo, hi).num_variants for lo, hi in WINDOWS]
+    if window_type == "bp":
+        complete = hm.exclude_missing_sites(populations=["p1", "p2"])
+        expected = [complete.get_subset_from_range(lo, hi).num_variants
+                    for lo, hi in WINDOWS]
+    else:
+        complete_mask = ~(hap[POPS["p1"] + POPS["p2"]] < 0).any(axis=0)
+        expected = [int(complete_mask[a:b].sum()) for a, b in
+                    zip(win["var_starts"].get(), win["var_stops"].get())]
     np.testing.assert_array_equal(mixed["n_variants"], expected)
 
 
