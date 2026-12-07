@@ -1188,6 +1188,12 @@ Bug fixes
   scan now carries each haplotype pair's shared length from one block of
   kept sites to the next, so it gathers one block at a time and gives
   the same scores as one scan of the whole region.
+* ``max_daf`` with ``missing_data='exclude'`` returned 0.0 instead of
+  NaN for a site with no call at all, since no allele is ever observed
+  there and that case was read the same as no site existing. It now
+  checks for a site that exists but is left with no complete call
+  before that check, and returns NaN there, matching the windowed
+  engines' own handling of a window 'exclude' empties entirely.
 
 New warnings
 ~~~~~~~~~~~~
