@@ -14,6 +14,7 @@ import pytest
 
 from pg_gpu import GenotypeMatrix, HaplotypeMatrix, HaploidDataWarning
 from pg_gpu._warnings import check_diploid_encoding
+from .conftest import bgzip_index
 
 
 def _i8(rows):
@@ -216,4 +217,81 @@ def test_normal_diploid_zarr_loads_without_warning(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error", HaploidDataWarning)
         hm = HaplotypeMatrix.from_zarr(path)
+    assert hm.num_haplotypes == 4
+
+
+# --- streaming: the source reads the store one chunk at a time, so it -----
+# checks each chunk as it arrives rather than the whole store up front.
+# bio2zarr pads a haploid call to a ploidy-2 axis with -2, distinct from
+# -1 (a true missing call).
+
+
+@pytest.fixture
+def mixed_ploidy_vcz(tmp_path):
+    # a is haploid, b and c diploid -- bio2zarr pads a's second allele with
+    # -2 at every site.
+    vcf_path = str(tmp_path / "mixed.vcf")
+    with open(vcf_path, "w") as f:
+        f.write(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=1>\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\n"
+            "1\t100\t.\tA\tT\t.\t.\t.\tGT\t0\t1|0\t1|1\n"
+            "1\t200\t.\tA\tT\t.\t.\t.\tGT\t1\t0|0\t.|.\n"
+            "1\t300\t.\tA\tT\t.\t.\t.\tGT\t0\t0|1\t1|0\n"
+        )
+    vcf_gz = bgzip_index(vcf_path)
+    zarr_path = str(tmp_path / "mixed.vcz")
+    # zarr_format=3 so the fixture also covers the kvikio fetcher, not just host.
+    HaplotypeMatrix.vcf_to_zarr(vcf_gz, zarr_path, worker_processes=1,
+                               show_progress=False, zarr_format=3)
+    return zarr_path
+
+
+def test_eager_haplotype_from_zarr_rejects_mixed_ploidy(mixed_ploidy_vcz):
+    with pytest.raises(ValueError, match=r"mixed-ploidy pad value.*\ba\b"):
+        HaplotypeMatrix.from_zarr(mixed_ploidy_vcz)
+
+
+@pytest.mark.parametrize("backend", ["host", "kvikio"])
+def test_streaming_haplotype_from_zarr_rejects_mixed_ploidy(mixed_ploidy_vcz, backend):
+    stream = HaplotypeMatrix.from_zarr(mixed_ploidy_vcz, streaming="always",
+                                       backend=backend)
+    with pytest.raises(ValueError, match=r"mixed-ploidy pad value.*\ba\b"):
+        stream.materialize()
+
+
+@pytest.mark.parametrize("backend", ["host", "kvikio"])
+def test_streaming_genotype_from_zarr_rejects_mixed_ploidy(mixed_ploidy_vcz, backend):
+    stream = GenotypeMatrix.from_zarr(mixed_ploidy_vcz, streaming="always",
+                                      backend=backend)
+    with pytest.raises(ValueError, match=r"mixed-ploidy pad value.*\ba\b"):
+        stream.materialize()
+
+
+@pytest.mark.parametrize("backend", ["host", "kvikio"])
+def test_streaming_sample_subset_rejects_mixed_ploidy(mixed_ploidy_vcz, backend):
+    # sample_subset exercises slice_subsample/slice_subsample_gpu, a
+    # different read path than the full materialize above.
+    stream = HaplotypeMatrix.from_zarr(mixed_ploidy_vcz, streaming="always",
+                                       backend=backend)
+    with pytest.raises(ValueError, match=r"mixed-ploidy pad value.*\ba\b"):
+        stream.materialize(sample_subset=[0, 1])  # a's two haplotype rows
+
+
+@pytest.mark.parametrize("backend", ["host", "kvikio"])
+def test_streaming_sample_subset_without_haploid_sample_loads(mixed_ploidy_vcz, backend):
+    # b and c are both genuinely diploid; excluding a's rows must load clean.
+    stream = HaplotypeMatrix.from_zarr(mixed_ploidy_vcz, streaming="always",
+                                       backend=backend)
+    hm = stream.materialize(sample_subset=[2, 3, 4, 5])
+    assert hm.num_haplotypes == 4
+
+
+def test_streaming_uniform_ploidy_zarr_has_no_pad(tmp_path):
+    hap = _i8([[1, 0], [0, 1], [0, 0], [1, 1]])  # 2 individuals, 2 variants
+    path = _to_vcz(hap, tmp_path)
+    stream = HaplotypeMatrix.from_zarr(path, streaming="always")
+    hm = stream.materialize()
     assert hm.num_haplotypes == 4

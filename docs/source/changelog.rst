@@ -533,6 +533,16 @@ Bug fixes
   ``theta_l`` and the eta estimators no longer cover a dropped site,
   where they previously did, so they can differ from the scalar
   functions on data that has one.
+* A VCZ store with a mixed-ploidy sample set (haploid and diploid
+  samples, e.g. males and females on the X) loaded through the eager
+  path raised ``ValueError``, as intended, but the streaming path
+  (``from_zarr(..., streaming="always")``) let it through: a haploid
+  call padded to the store's ploidy-2 axis with bio2zarr's ``-2`` fill
+  value looked like a second haplotype row of all-missing calls,
+  doubling the haplotype count and biasing every statistic. The
+  streaming source now checks each chunk as it is read and raises the
+  same error ``from_zarr`` already gives eagerly, for both
+  ``HaplotypeMatrix`` and ``GenotypeMatrix``.
 * ``moments_ld.compute_ld_statistics`` ignored ``accessible_bed`` when
   the input was a ``haplotype_matrix`` or a ``genotype_matrix``, and
   returned the unmasked statistics with no error; only the VCF path read
