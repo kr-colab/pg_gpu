@@ -890,20 +890,26 @@ def _r2_tiles(r2_matrix_or_matrix, missing_data='include'):
     return tile, r2_matrix.shape[0]
 
 
-def _upper_tile_marginals(tile, m, tile_size=None):
+def _upper_tile_marginals(tile, m, tile_size=None, nonzero=False):
     """Per-site sums over the pairs ``i < j`` of ``m`` sites, one tile at a
     time: each site's value sum and defined-pair count against later sites
     (its row) and against earlier sites (its column).
 
     ``tile(i0, i1, j0, j1)`` gives the values of sites ``[i0, i1)`` against
     ``[j0, j1)`` and which pairs are defined (an undefined value is 0).
-    Returns ``(row_sum, col_sum, row_cnt, col_cnt)``.
+    Returns ``(row_sum, col_sum, row_cnt, col_cnt)``. With ``nonzero`` it
+    also returns ``(row_nz, col_nz)``, the pairs with a nonzero value; a
+    difference of their prefix sums is exact, where one of the value sums
+    is not.
     """
     step = min(m, tile_size or _ld_tile_size())
     row_sum = cp.zeros(m, dtype=cp.float64)
     col_sum = cp.zeros(m, dtype=cp.float64)
     row_cnt = cp.zeros(m, dtype=cp.int64)
     col_cnt = cp.zeros(m, dtype=cp.int64)
+    if nonzero:
+        row_nz = cp.zeros(m, dtype=cp.int64)
+        col_nz = cp.zeros(m, dtype=cp.int64)
     for i0 in range(0, m, step):
         i1 = min(i0 + step, m)
         for j0 in range(i0, m, step):
@@ -918,7 +924,14 @@ def _upper_tile_marginals(tile, m, tile_size=None):
             col_sum[j0:j1] += values.sum(axis=0)
             row_cnt[i0:i1] += defined.sum(axis=1)
             col_cnt[j0:j1] += defined.sum(axis=0)
+            if nonzero:
+                is_nonzero = values != 0
+                row_nz[i0:i1] += is_nonzero.sum(axis=1)
+                col_nz[j0:j1] += is_nonzero.sum(axis=0)
+                del is_nonzero
             del values, defined
+    if nonzero:
+        return row_sum, col_sum, row_cnt, col_cnt, row_nz, col_nz
     return row_sum, col_sum, row_cnt, col_cnt
 
 
@@ -934,7 +947,8 @@ def _omega_from_tiles(tile, m, tile_size=None):
     """
     if m < 2:
         return float('nan')
-    row_sum, col_sum, row_cnt, col_cnt = _upper_tile_marginals(tile, m, tile_size)
+    row_sum, col_sum, row_cnt, col_cnt, row_nz, col_nz = _upper_tile_marginals(
+        tile, m, tile_size, nonzero=True)
 
     keep = cp.where(row_cnt + col_cnt > 0)[0]
     m = int(keep.size)
@@ -942,6 +956,7 @@ def _omega_from_tiles(tile, m, tile_size=None):
         return float('nan')
     row_sum, col_sum = row_sum[keep], col_sum[keep]
     row_cnt, col_cnt = row_cnt[keep], col_cnt[keep]
+    row_nz, col_nz = row_nz[keep], col_nz[keep]
 
     # partition points l = 3..m-2 (matching diploSHIC)
     last = cp.arange(3, m - 1) - 1
@@ -949,12 +964,20 @@ def _omega_from_tiles(tile, m, tile_size=None):
     row_prefix = cp.cumsum(row_sum)
     col_cnt_prefix = cp.cumsum(col_cnt)
     row_cnt_prefix = cp.cumsum(row_cnt)
+    col_nz_prefix = cp.cumsum(col_nz)
+    row_nz_prefix = cp.cumsum(row_nz)
 
     # left block: pairs i < j < l; cross block: i < l <= j
     left_sum = col_prefix[last]
     left_count = col_cnt_prefix[last]
     cross_sum = row_prefix[last] - left_sum
     cross_count = row_cnt_prefix[last] - left_count
+    # A cross block of only zero values sums to exactly 0, but the
+    # difference of two prefix sums leaves rounding noise of either sign; a
+    # positive one would divide into a huge omega. The nonzero counts are
+    # whole numbers, so their difference says exactly whether the block has
+    # a value to sum.
+    cross_nonzero = row_nz_prefix[last] - col_nz_prefix[last]
     total_sum = col_prefix[-1]
     total_count = col_cnt_prefix[-1]
     right_sum = total_sum - left_sum - cross_sum
@@ -963,7 +986,9 @@ def _omega_from_tiles(tile, m, tile_size=None):
     n_cross = cross_count
     within_sum = left_sum + right_sum
 
-    valid = (n_within > 0) & (n_cross > 0) & (cross_sum > 0)
+    # An undefined pair holds 0, so a nonzero pair is a defined one and
+    # cross_nonzero > 0 implies n_cross > 0.
+    valid = (n_within > 0) & (cross_nonzero > 0) & (cross_sum > 0)
 
     mean_within = within_sum / n_within.astype(cp.float64)
     mean_cross = cross_sum / n_cross.astype(cp.float64)

@@ -8,6 +8,9 @@ correlation for the diploid r2 matrix, the single-stat functions for the
 multi-stat dispatcher, and hand values for mu_ld and the population-data
 unpacker.
 """
+import math
+import warnings
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -543,32 +546,6 @@ class TestPi2MultiThresholds:
         assert bool(cp.isnan(pi2(counts, populations=(1, 1, 1, 0))[0]))
 
 
-def _omega_reference(r2):
-    """Omega the m x m way: drop sites with no defined pair, then take every
-    block sum from 2-D prefix sums of the upper triangle."""
-    r2 = np.array(r2, dtype=np.float64)
-    finite = ~np.isnan(r2)
-    np.fill_diagonal(finite, False)
-    good = np.where(finite.any(axis=1))[0]
-    r2 = r2[np.ix_(good, good)]
-    m = r2.shape[0]
-    if m < 5:
-        return np.nan
-    upper = np.triu(np.nan_to_num(r2, nan=0.0), k=1)
-    defined = np.triu(~np.isnan(r2), k=1).astype(np.int64)
-    S = upper.cumsum(axis=0).cumsum(axis=1)
-    C = defined.cumsum(axis=0).cumsum(axis=1)
-    best = -np.inf
-    for l in range(3, m - 1):
-        left, left_n = S[l - 1, l - 1], C[l - 1, l - 1]
-        cross, cross_n = S[l - 1, m - 1] - left, C[l - 1, m - 1] - left_n
-        within_n = C[m - 1, m - 1] - cross_n
-        within = S[m - 1, m - 1] - cross
-        if within_n > 0 and cross_n > 0 and cross > 0:
-            best = max(best, (within / within_n) / (cross / cross_n))
-    return np.nan if best == -np.inf else best
-
-
 def _omega_hm(seed, missing=0.0, n_hap=40, m=60):
     rng = np.random.default_rng(seed)
     hap = (rng.random((n_hap, m)) < rng.uniform(0.1, 0.5, m)).astype(np.int8)
@@ -594,7 +571,7 @@ def test_omega_from_marginals_matches_the_matrix_form(monkeypatch, tile_size, es
             r2 = cp.where(valid, tile, cp.nan)
         else:
             r2 = ld._resolve_r2_matrix(hm.restrict_to_biallelic())
-        want = _omega_reference(cp.asnumpy(r2))
+        want = _omega_exact(cp.asnumpy(r2))
         got = omega(hm, estimator=estimator)
         np.testing.assert_allclose(got, want, rtol=1e-12, equal_nan=True,
                                    err_msg=f"seed {seed}")
@@ -606,7 +583,7 @@ def test_omega_tiles_keep_a_scattered_undefined_pair(monkeypatch, tile_size):
     if tile_size is not None:
         monkeypatch.setattr(ld, "_ld_tile_size", lambda *args, **kwargs: tile_size)
     r2 = _hand_r2_matrix_one_scattered_undefined_pair()
-    assert omega(cp.asarray(r2)) == pytest.approx(_omega_reference(r2), rel=1e-12)
+    assert omega(cp.asarray(r2)) == pytest.approx(_omega_exact(r2), rel=1e-12)
 
 
 def test_omega_rogers_huff_tiles_match_one_tile(monkeypatch):
@@ -703,3 +680,77 @@ def test_rogers_huff_holds_one_tile_not_the_matrix(monkeypatch, stat):
     # The tile model plus the per-site dosage arrays; one float64 m x m
     # array alone is 128 MB.
     assert hook.peak < ld._LD_BYTES_PER_PAIR * 500 ** 2 + 64 * 50 * 4000
+
+
+def _omega_exact(r2):
+    """Omega the direct way: drop sites with no defined pair, then sum every
+    cross block on its own (math.fsum), so no sum is a difference of two
+    larger ones."""
+    r2 = np.array(r2, dtype=np.float64)
+    finite = ~np.isnan(r2)
+    np.fill_diagonal(finite, False)
+    good = np.where(finite.any(axis=1))[0]
+    r2 = r2[np.ix_(good, good)]
+    m = r2.shape[0]
+    if m < 5:
+        return np.nan
+    upper = np.triu(np.nan_to_num(r2, nan=0.0), k=1)
+    defined = np.triu(~np.isnan(r2), k=1)
+    total, total_n = math.fsum(upper.ravel()), int(defined.sum())
+    best = -np.inf
+    for l in range(3, m - 1):
+        cross = math.fsum(upper[:l, l:].ravel())
+        cross_n = int(defined[:l, l:].sum())
+        within_n = total_n - cross_n
+        if within_n > 0 and cross_n > 0 and cross > 0:
+            best = max(best, ((total - cross) / within_n) / (cross / cross_n))
+    return np.nan if best == -np.inf else best
+
+
+def _sparse_ld_window(seed, n_hap, m):
+    """Low-LD haplotypes with missing calls and some third alleles: many
+    sigma_d2 pairs are exactly 0, so whole cross blocks can be zero."""
+    rng = np.random.default_rng(seed)
+    missing = rng.uniform(0.0, 0.3)
+    freqs = rng.uniform(0.05, 0.95, m)          # drawn before the calls
+    hap = (rng.random((n_hap, m)) < freqs).astype(np.int8)
+    n_tri = rng.integers(0, max(1, m // 10) + 1)
+    for c in rng.choice(m, size=n_tri, replace=False) if n_tri else []:
+        hap[rng.choice(n_hap, size=max(1, n_hap // 10), replace=False), c] = 2
+    hap[rng.random(hap.shape) < missing] = -1
+    return hap, np.arange(m, dtype=np.int64) * 7 + 1
+
+
+def test_omega_ignores_a_cross_block_of_only_zeros():
+    # At the split l = 55 of this window, every cross pair has sigma_d2
+    # exactly 0. A difference of prefix sums leaves +5e-15 there, which
+    # divided into an omega of 1.8e14; the exact answer is that of l = 10.
+    n_hap = int(np.random.default_rng(81).integers(10, 40))
+    m = int(np.random.default_rng(82).integers(20, 400))
+    hap, pos = _sparse_ld_window(1081, n_hap, m)
+    s, e = 147, 220
+    win = HaplotypeMatrix(hap[:, s:e].copy(), pos[s:e].copy(), 1, int(pos[e - 1]) + 7)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        got = omega(win.restrict_to_biallelic())
+    assert got == pytest.approx(2.199681841878405, rel=1e-12)
+
+
+def test_omega_matches_direct_cross_sums_on_sparse_windows():
+    # Random low-LD windows; every cross block summed directly is the
+    # reference, which no cancellation can move.
+    from pg_gpu import ld_statistics as ld
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for seed in range(400):
+            rng = np.random.default_rng(seed)
+            n_hap, m = int(rng.integers(10, 40)), int(rng.integers(20, 200))
+            hap, pos = _sparse_ld_window(20_000 + seed, n_hap, m)
+            win = HaplotypeMatrix(hap, pos, 1, int(pos[-1]) + 7).restrict_to_biallelic()
+            hap_clean, valid_mask, k = ld._prepare_segregating(win)
+            if k < 5:
+                continue
+            tile, valid = ld._tile_sigma_d2(hap_clean, valid_mask, hap_clean, valid_mask)
+            want = _omega_exact(cp.asnumpy(cp.where(valid, tile, cp.nan)))
+            np.testing.assert_allclose(omega(win), want, rtol=1e-9, equal_nan=True,
+                                       err_msg=f"seed {seed}")
