@@ -100,6 +100,18 @@ def test_fully_missing_diploid_not_treated_as_haploid():
         check_diploid_encoding(gt, source="test")
 
 
+def test_partial_pad_with_genuine_diploid_calls_raises():
+    # Sample 0 is genuinely diploid at site 0 (both alleles called) but
+    # padded with bio2zarr's -2 at site 1 -- e.g. a male's diploid PAR call
+    # alongside a padded hemizygous X call. called1.any(axis=0) is True for
+    # this sample (site 0's second allele is called), so the haploid-pattern
+    # check below never flags it; only the direct -2 check does.
+    gt = _i8([[[0, 1], [0, 0]],
+             [[0, -2], [1, 1]]])
+    with pytest.raises(ValueError, match="mixed-ploidy pad value"):
+        check_diploid_encoding(gt, sample_names=["a", "b"], source="test")
+
+
 @pytest.mark.parametrize("ploidy", [1, 3, 4])
 def test_non_diploid_ploidy_raises(ploidy):
     gt = np.zeros((4, 3, ploidy), dtype=np.int8)
@@ -295,3 +307,13 @@ def test_streaming_uniform_ploidy_zarr_has_no_pad(tmp_path):
     stream = HaplotypeMatrix.from_zarr(path, streaming="always")
     hm = stream.materialize()
     assert hm.num_haplotypes == 4
+
+
+def test_raise_if_ploidy_pad_handles_empty_block(tmp_path):
+    # A block with variants but no samples must not crash min() on an
+    # empty array.
+    from pg_gpu.zarr_source import ZarrGenotypeSource
+    hap = _i8([[1, 0], [0, 1], [0, 0], [1, 1]])
+    path = _to_vcz(hap, tmp_path)
+    src = ZarrGenotypeSource(path)
+    src._raise_if_ploidy_pad(np.empty((3, 0, 2), dtype=np.int8))

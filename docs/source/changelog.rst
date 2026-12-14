@@ -534,15 +534,19 @@ Bug fixes
   where they previously did, so they can differ from the scalar
   functions on data that has one.
 * A VCZ store with a mixed-ploidy sample set (haploid and diploid
-  samples, e.g. males and females on the X) loaded through the eager
-  path raised ``ValueError``, as intended, but the streaming path
-  (``from_zarr(..., streaming="always")``) let it through: a haploid
-  call padded to the store's ploidy-2 axis with bio2zarr's ``-2`` fill
-  value looked like a second haplotype row of all-missing calls,
-  doubling the haplotype count and biasing every statistic. The
-  streaming source now checks each chunk as it is read and raises the
-  same error ``from_zarr`` already gives eagerly, for both
-  ``HaplotypeMatrix`` and ``GenotypeMatrix``.
+  samples, e.g. males and females on the X) could load with no error on
+  either path. The eager path's ``check_diploid_encoding`` only caught a
+  sample whose calls were entirely haploid; a sample with some
+  genuinely diploid calls and some haploid calls padded with bio2zarr's
+  ``-2`` fill value (e.g. a male's diploid PAR alongside his padded
+  hemizygous X) loaded with no error on either path, each padded call
+  counted as a half-missing diploid call, doubling the haplotype count
+  and biasing every statistic. ``check_diploid_encoding`` now raises for
+  any ``-2`` in the data, not only a wholly-haploid sample, so the eager
+  path also rejects stores it previously loaded silently; the streaming
+  path (``from_zarr(..., streaming="always")``) checks each chunk as it
+  is read and raises the same way. Affects both ``HaplotypeMatrix`` and
+  ``GenotypeMatrix``.
 * ``moments_ld.compute_ld_statistics`` ignored ``accessible_bed`` when
   the input was a ``haplotype_matrix`` or a ``genotype_matrix``, and
   returned the unmasked statistics with no error; only the VCF path read

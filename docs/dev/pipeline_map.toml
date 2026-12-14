@@ -159,6 +159,7 @@ notes = "region and samples match HaplotypeMatrix.from_vcf. Without region, a VC
 params = ["path", "region", "accessible_bed", "include_invariant", "pop_assignment", "streaming", "chunk_bp", "prefetch", "backend", "fields"]
 returns = "GenotypeMatrix, or StreamingGenotypeMatrix on the streaming path"
 span = "include_invariant=True sets the mask to the record positions (accessible._called_sites_mask) on the eager and the streaming path (accessible.resolve_streaming_accessible_mask). accessible_bed sets the mask on both paths, on the region's contig, else the store's; data on several contigs need region= (ValueError), with or without accessible_bed, as in HaplotypeMatrix.from_zarr."
+notes = "Shares zarr_source.ZarrGenotypeSource with HaplotypeMatrix.from_zarr, so the mixed-ploidy pad check described there (check_diploid_encoding eagerly, zarr_source.ZarrGenotypeSource._raise_if_ploidy_pad per chunk when streaming) applies here the same way."
 
 [inputs."GenotypeMatrix.from_haplotype_matrix"]
 params = ["hap_matrix"]

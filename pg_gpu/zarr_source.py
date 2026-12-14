@@ -180,9 +180,12 @@ class ZarrGenotypeSource:
         own ploidy there is shorter. One ``min()`` covers the common case
         where nothing is wrong; only a hit pays for finding which
         sample(s) -- named from this one chunk only, since streaming reads
-        one chunk at a time and a later one could hold more.
+        one chunk at a time and a later one could hold more. Rejects a
+        sample as a whole: ``block`` holds every requested sample's full
+        ploidy axis before the final per-copy gather, so a subset asking
+        for only one copy of a padded sample still raises.
         """
-        if self.ploidy != 2 or int(block.min()) > -2:
+        if self.ploidy != 2 or block.size == 0 or int(block.min()) > -2:
             return
         mask = (block == -2).any(axis=(0, 2))
         mask = mask.get() if hasattr(mask, 'get') else mask

@@ -622,6 +622,12 @@ class _StreamingMatrixBase:
             The stream's ``sample_sets`` are renumbered into the subset:
             each population keeps the members the subset retains, and a
             population with none left is dropped.
+
+            The mixed-ploidy pad check (see ``HaplotypeMatrix.from_zarr``)
+            only covers the rows actually read, so a subset that excludes
+            a padded sample loads with no error even though an
+            unrestricted ``materialize()`` or a windowed scan of the same
+            stream would raise.
         """
         if region is None:
             left, right = self.chrom_start, self.chrom_end

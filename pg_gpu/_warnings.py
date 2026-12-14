@@ -799,10 +799,13 @@ def check_diploid_encoding(gt, sample_names=None, source="input",
 
     # -2 is bio2zarr's ploidy-pad sentinel and never a scikit-allel value,
     # so it is unambiguous evidence of padding even for a sample that is
-    # otherwise genuinely diploid elsewhere (e.g. a male's PAR calls).
-    has_pad = (gt == -2).any(axis=(0, 2))
-    if has_pad.any():
-        _raise_mixed_ploidy_pad(sample_names, np.nonzero(has_pad)[0], source)
+    # otherwise genuinely diploid elsewhere (e.g. a male's PAR calls). A
+    # plain min() first lets clean data -- the common case -- skip the
+    # full mask and reduction below.
+    if gt.size and int(gt.min()) <= -2:
+        has_pad = (gt == -2).any(axis=(0, 2))
+        if has_pad.any():
+            _raise_mixed_ploidy_pad(sample_names, np.nonzero(has_pad)[0], source)
 
     a0 = gt[:, :, 0]
     a1 = gt[:, :, 1]
