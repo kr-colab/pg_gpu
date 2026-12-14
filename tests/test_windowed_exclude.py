@@ -361,9 +361,8 @@ def test_max_daf_nan_when_exclude_empties_a_window_with_data():
 
 
 def test_max_daf_nan_when_every_call_at_a_site_is_missing():
-    # A site with no call at all observes no allele, same as a window with
-    # no site -- but a site existed here, so 'exclude' leaves it undefined
-    # (NaN), not 0.0.
+    # No allele is observed in either case, but only a window that had a
+    # site becomes NaN; one with no site stays 0.0. A site existed here.
     hap = np.array([[-1], [-1], [-1], [-1]], dtype=np.int8)
     hm = HaplotypeMatrix(hap, np.array([10]))
     assert np.isnan(diversity.max_daf(hm, missing_data='exclude'))

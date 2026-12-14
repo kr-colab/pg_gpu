@@ -1603,8 +1603,8 @@ def max_daf(haplotype_matrix: HaplotypeMatrix,
     Returns
     -------
     float
-        Maximum DAF in [0, 1], or NaN when ``'exclude'`` leaves no complete
-        site.
+        Maximum DAF in [0, 1]; 0.0 with no derived allele or no variant;
+        under ``'exclude'``, NaN where a site existed but none is complete.
     """
     _warn_unpolarized(haplotype_matrix, context="max_daf")
 
@@ -1618,10 +1618,9 @@ def max_daf(haplotype_matrix: HaplotypeMatrix,
 
     from ._memutil import allele_counts
     ac, n_valid_i = allele_counts(matrix.haplotypes)
-    # A window a site exists in but 'exclude' empties entirely -- no allele
-    # is ever observed there, same as a window with no site at all -- is
-    # undefined rather than 0.0, so this runs before the "no derived allele
-    # anywhere" check below.
+    # No allele is observed in either case, but only a window that had a
+    # site becomes NaN; one with no site stays 0.0. Runs before the "no
+    # derived allele anywhere" check below.
     if missing_data == 'exclude':
         complete = n_valid_i == matrix.haplotypes.shape[0]
         if matrix.haplotypes.shape[1] > 0 and not bool(cp.any(complete)):
