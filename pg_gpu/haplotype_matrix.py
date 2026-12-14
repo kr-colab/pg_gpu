@@ -890,7 +890,11 @@ class HaplotypeMatrix:
             memory and picks streaming when the full matrix would
             consume more than half the device. Scikit-allel-formatted
             zarr always routes to the single-shot path because the
-            only allowed format for ``'streaming'`` is VCZ.
+            only allowed format for ``'streaming'`` is VCZ. On the
+            streaming path, a mixed-ploidy pad value is only checked
+            chunk by chunk as the scan reaches it, so that error can
+            surface partway through a long scan rather than at
+            construction.
         chunk_bp : int, optional
             Genomic chunk size in bp for the streaming path. Ignored
             when the data are loaded into GPU memory in one shot.
