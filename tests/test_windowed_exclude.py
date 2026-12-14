@@ -360,6 +360,15 @@ def test_max_daf_nan_when_exclude_empties_a_window_with_data():
     assert np.isnan(diversity.max_daf(window0, missing_data='exclude'))
 
 
+def test_max_daf_nan_when_every_call_at_a_site_is_missing():
+    # No allele is observed in either case, but only a window that had a
+    # site becomes NaN; one with no site stays 0.0. A site existed here.
+    hap = np.array([[-1], [-1], [-1], [-1]], dtype=np.int8)
+    hm = HaplotypeMatrix(hap, np.array([10]))
+    assert np.isnan(diversity.max_daf(hm, missing_data='exclude'))
+    assert diversity.max_daf(hm, missing_data='include') == 0.0
+
+
 def test_rate_stats_nan_when_exclude_empties_a_window_with_data():
     # Same two-site, two-window matrix as the max_daf case above: window 0's
     # two sites are each missing a call, so 'exclude' drops both -- NaN, not
