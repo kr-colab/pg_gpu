@@ -22,9 +22,28 @@ def _upper_triangle(mat):
     return mat[idx_i, idx_j]
 
 
+# Bytes dist_moments holds per entry of a block of the distance matrix: the
+# float64 matches, joint-valid counts and distances, the defined mask, and
+# the float64 temporaries of the masked and centered sums.
+_DIST_BYTES_PER_ENTRY = 64
+
+
+def _dist_rows_per_block(n_rows):
+    """Rows of the distance matrix ``dist_moments`` takes per block."""
+    from ._memutil import estimate_indiv_block_size
+    return estimate_indiv_block_size(max(n_rows, 1), bytes_per_element=_DIST_BYTES_PER_ENTRY,
+                                     n_intermediates=1, memory_fraction=0.3)
+
+
 def _diffs_matrix_gpu(matrix, kind, population, missing_data):
     """Per-site differences between every two rows of ``matrix``, as a
-    square CuPy matrix; NaN for two rows with no site called in both.
+    square CuPy matrix; NaN for two rows with no site called in both."""
+    return _pairwise_diffs_matrix_gpu(
+        _diff_calls(matrix, kind, population, missing_data), missing_data='normalize')
+
+
+def _diff_calls(matrix, kind, population, missing_data):
+    """The calls whose per-site differences ``_diffs_matrix_gpu`` takes.
 
     ``kind`` is the class that the caller takes: its rows are haplotypes
     (allele indices) or individuals (0/1/2 genotypes), and both count
@@ -41,10 +60,15 @@ def _diffs_matrix_gpu(matrix, kind, population, missing_data):
     calls = matrix.genotypes if kind is GenotypeMatrix else matrix.haplotypes
     if missing_data == 'exclude':
         calls = complete_sites(calls)
-    return _pairwise_diffs_matrix_gpu(calls, missing_data='normalize')
+    return calls
 
 
 def _pairwise_diffs_matrix_gpu(hap, missing_data='include'):
+    """Full pairwise Hamming distance matrix; see ``_pairwise_diffs_rows``."""
+    return _pairwise_diffs_rows(hap, 0, hap.shape[0], missing_data)
+
+
+def _pairwise_diffs_rows(hap, r0, r1, missing_data='include'):
     """Compute full pairwise Hamming distance matrix on GPU.
 
     Internal helper returning the raw cupy distance matrix. Used by
@@ -77,10 +101,15 @@ def _pairwise_diffs_matrix_gpu(hap, missing_data='include'):
         Under 'normalize' and 'scale' a pair with no jointly non-missing
         site has no distance and gets NaN.
 
+    r0, r1 : int
+        The rows ``[r0, r1)`` to compare with every row. Each entry is a
+        sum of 0/1 products, exact in float64, so a block of rows gives the
+        same values as those rows of the whole matrix.
+
     Returns
     -------
-    diffs_mat : cupy.ndarray, float64, shape (n_hap, n_hap)
-        Pairwise distance matrix on GPU.
+    diffs_mat : cupy.ndarray, float64, shape (r1 - r0, n_hap)
+        Pairwise distances of the rows on GPU.
     """
     from ._memutil import estimate_variant_chunk_size
 
@@ -94,18 +123,18 @@ def _pairwise_diffs_matrix_gpu(hap, missing_data='include'):
     max_allele = int(hap.max()) if hap.size else -1
     n_alleles = max(max_allele + 1, 0)
 
-    matches = cp.zeros((n_hap, n_hap), dtype=cp.float64)
-    joint_valid = cp.zeros((n_hap, n_hap), dtype=cp.float64)
+    matches = cp.zeros((r1 - r0, n_hap), dtype=cp.float64)
+    joint_valid = cp.zeros((r1 - r0, n_hap), dtype=cp.float64)
 
     for start in range(0, n_var, chunk_size):
         end = min(start + chunk_size, n_var)
         h_chunk = cp.asarray(hap[:, start:end]) if is_numpy else hap[:, start:end]
         v_chunk = (h_chunk >= 0).astype(cp.float64)
-        joint_valid += v_chunk @ v_chunk.T
+        joint_valid += v_chunk[r0:r1] @ v_chunk.T
         # sites where both carry allele v (missing is -1, matches no v >= 0)
         for v in range(n_alleles):
             iv = (h_chunk == v).astype(cp.float64)
-            matches += iv @ iv.T
+            matches += iv[r0:r1] @ iv.T
             del iv
         del h_chunk, v_chunk
 
@@ -220,24 +249,52 @@ def dist_moments(matrix, population=None, missing_data='include'):
                    alternative="pass a GenotypeMatrix for individual-level "
                    "distances")
     kind = GenotypeMatrix if isinstance(matrix, GenotypeMatrix) else HaplotypeMatrix
-    diffs = _diffs_matrix_gpu(matrix, kind, population, missing_data)
-    n_rows = diffs.shape[0]
+    calls = _diff_calls(matrix, kind, population, missing_data)
+    n_rows = calls.shape[0]
+    # The distances come a block of rows at a time, so no n x n matrix is
+    # held when the rows are many. Each pair is there twice, as (i, j) and
+    # (j, i); the reductions run over both and skip the diagonal, and the
+    # count and the sums are halved below. The centered sums need the mean,
+    # so a second pass recomputes the blocks; one block is kept instead.
+    step = _dist_rows_per_block(n_rows)
+    bounds = [(r0, min(r0 + step, n_rows)) for r0 in range(0, n_rows, step)] or [(0, 0)]
 
-    # The matrix is symmetric, so each pair is there twice. The reductions
-    # run over the whole matrix, without its diagonal, and the count and
-    # the sums are halved; that needs no index of the upper triangle. Only
-    # six scalars come to the host, in one copy.
-    cp.fill_diagonal(diffs, cp.nan)
-    defined = cp.isfinite(diffs)
-    count = defined.sum()
-    mean = cp.where(defined, diffs, 0.0).sum() / count
-    centered = cp.where(defined, diffs - mean, 0.0)
-    c2 = centered * centered
+    def block(r0, r1):
+        diffs = _pairwise_diffs_rows(calls, r0, r1, missing_data='normalize')
+        idx = cp.arange(r1 - r0)
+        diffs[idx, idx + r0] = cp.nan
+        return diffs
+
+    kept = block(*bounds[0]) if len(bounds) == 1 else None
+
+    def blocks():
+        return [kept] if kept is not None else (block(r0, r1) for r0, r1 in bounds)
+    count = cp.zeros((), dtype=cp.int64)
+    total = cp.zeros((), dtype=cp.float64)
+    low = cp.full((), cp.inf)
+    high = cp.full((), -cp.inf)
+    for diffs in blocks():
+        defined = cp.isfinite(diffs)
+        count += defined.sum()
+        total += cp.where(defined, diffs, 0.0).sum()
+        if diffs.size:
+            low = cp.minimum(low, cp.where(defined, diffs, cp.inf).min())
+            high = cp.maximum(high, cp.where(defined, diffs, -cp.inf).max())
+        del diffs, defined
+    mean = total / count
+    sum_c2 = cp.zeros((), dtype=cp.float64)
+    sum_c3 = cp.zeros((), dtype=cp.float64)
+    sum_c4 = cp.zeros((), dtype=cp.float64)
+    for diffs in blocks():
+        centered = cp.where(cp.isfinite(diffs), diffs - mean, 0.0)
+        c2 = centered * centered
+        sum_c2 += c2.sum()
+        sum_c3 += (c2 * centered).sum()
+        sum_c4 += (c2 * c2).sum()
+        del diffs, centered, c2
+    # Only six scalars come to the host, in one copy.
     count, sum_c2, sum_c3, sum_c4, low, high = cp.stack([
-        count, c2.sum(), (c2 * centered).sum(), (c2 * c2).sum(),
-        cp.where(defined, diffs, cp.inf).min(),
-        cp.where(defined, diffs, -cp.inf).max()]).get()
-
+        count, sum_c2, sum_c3, sum_c4, low, high]).get()
     n = int(count) // 2
     fill = 0.0 if n == n_rows * (n_rows - 1) // 2 else np.nan
     if n < 2:
