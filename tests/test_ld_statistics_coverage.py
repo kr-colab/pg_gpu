@@ -9,6 +9,7 @@ multi-stat dispatcher, and hand values for mu_ld and the population-data
 unpacker.
 """
 import math
+from fractions import Fraction
 import warnings
 
 import cupy as cp
@@ -685,7 +686,8 @@ def test_rogers_huff_holds_one_tile_not_the_matrix(monkeypatch, stat):
 def _omega_exact(r2):
     """Omega the direct way: drop sites with no defined pair, then sum every
     cross block on its own (math.fsum), so no sum is a difference of two
-    larger ones."""
+    larger ones. For float r^2 arrays; sigma_d2 windows use the exact
+    _omega_fractions."""
     r2 = np.array(r2, dtype=np.float64)
     finite = ~np.isnan(r2)
     np.fill_diagonal(finite, False)
@@ -736,21 +738,86 @@ def test_omega_ignores_a_cross_block_of_only_zeros():
     assert got == pytest.approx(2.199681841878405, rel=1e-12)
 
 
-def test_omega_matches_direct_cross_sums_on_sparse_windows():
-    # Random low-LD windows; every cross block summed directly is the
-    # reference, which no cancellation can move.
+def _sigma_d2_fractions(hap_clean, valid_mask):
+    """Every pair's sigma_d2 as an exact Fraction (None where undefined):
+    the D^2 and pi^2 numerators of _tile_sigma_d2 are whole numbers."""
+    h = np.asarray(hap_clean, dtype=np.int64)
+    v = np.asarray(valid_mask, dtype=np.int64)
+    c1, s12, s13, n = h.T @ h, h.T @ v, v.T @ h, v.T @ v
+    m = h.shape[1]
+    out = [[None] * m for _ in range(m)]
+    for i in range(m):
+        for j in range(m):
+            a = int(c1[i, j])
+            b, c = int(s12[i, j]) - a, int(s13[i, j]) - a
+            d = int(n[i, j]) - a - b - c
+            dd = a * (a - 1) * d * (d - 1) + b * (b - 1) * c * (c - 1) - 2 * a * b * c * d
+            pp = ((a + b) * (a + c) * (b + d) * (c + d)
+                  - a * d * (-1 + a + 3 * b + 3 * c + d)
+                  - b * c * (-1 + 3 * a + b + c + 3 * d))
+            if int(n[i, j]) >= 4 and pp != 0:
+                out[i][j] = Fraction(dd, pp)
+    return out
+
+
+def _omega_fractions(r):
+    """Omega in exact arithmetic over pair values that may be None."""
+    m = len(r)
+    good = [i for i in range(m) if any(r[i][j] is not None for j in range(m) if j != i)]
+    r = [[r[a][b] for b in good] for a in good]
+    m = len(r)
+    if m < 5:
+        return np.nan
+    defined = [(i, j) for i in range(m) for j in range(i + 1, m) if r[i][j] is not None]
+    total = sum((r[i][j] for i, j in defined), Fraction(0))
+    best = None
+    for l in range(3, m - 1):
+        cross_values = [r[i][j] for i in range(l) for j in range(l, m) if r[i][j] is not None]
+        cross = sum(cross_values, Fraction(0))
+        n_cross, n_within = len(cross_values), len(defined) - len(cross_values)
+        if n_within > 0 and n_cross > 0 and cross > 0:
+            value = ((total - cross) / n_within) / (cross / n_cross)
+            best = value if best is None or value > best else best
+    return np.nan if best is None else float(best)
+
+
+def test_omega_keeps_no_split_whose_values_cancel():
+    # Five haplotypes give sigma_d2 values of +-1/3, +-0.4 and +-1, so at
+    # l = 15 the cross block's nonzero values cancel to exactly 0. Its
+    # float sum is rounding noise, which once divided into 1.04e15.
+    hap = np.array([
+        [1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0],
+        [0, 1, 0, 1, 1, -1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1],
+        [0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1],
+        [1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, -1],
+        [1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0],
+    ], dtype=np.int8)
+    pos = np.arange(1, hap.shape[1] + 1, dtype=np.int64)
+    win = HaplotypeMatrix(hap, pos, 1, int(pos[-1]) + 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        got = omega(win.restrict_to_biallelic())
+    assert got == pytest.approx(1.3554216867469882, rel=1e-12)
+
+
+@pytest.mark.parametrize("n_hap_range, n_windows", [((4, 17), 2000), ((10, 40), 300)],
+                         ids=["small", "large"])
+def test_omega_matches_exact_arithmetic_on_sparse_windows(n_hap_range, n_windows):
+    # Random low-LD windows, against omega in exact rational arithmetic: no
+    # float sum, the reference's included, can tell the sign of a cross
+    # block whose values cancel, and small samples make that common.
     from pg_gpu import ld_statistics as ld
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for seed in range(400):
+        for seed in range(n_windows):
             rng = np.random.default_rng(seed)
-            n_hap, m = int(rng.integers(10, 40)), int(rng.integers(20, 200))
-            hap, pos = _sparse_ld_window(20_000 + seed, n_hap, m)
+            n_hap, m = int(rng.integers(*n_hap_range)), int(rng.integers(8, 40))
+            hap, pos = _sparse_ld_window(30_000 + seed, n_hap, m)
             win = HaplotypeMatrix(hap, pos, 1, int(pos[-1]) + 7).restrict_to_biallelic()
             hap_clean, valid_mask, k = ld._prepare_segregating(win)
-            if k < 5:
-                continue
-            tile, valid = ld._tile_sigma_d2(hap_clean, valid_mask, hap_clean, valid_mask)
-            want = _omega_exact(cp.asnumpy(cp.where(valid, tile, cp.nan)))
-            np.testing.assert_allclose(omega(win), want, rtol=1e-9, equal_nan=True,
-                                       err_msg=f"seed {seed}")
+            want = np.nan if k < 2 else _omega_fractions(
+                _sigma_d2_fractions(cp.asnumpy(hap_clean), cp.asnumpy(valid_mask)))
+            # atol: an omega of exactly 0 (a within block that cancels)
+            # comes out as rounding noise near 0.
+            np.testing.assert_allclose(omega(win), want, rtol=1e-9, atol=1e-12,
+                                       equal_nan=True, err_msg=f"seed {seed}")

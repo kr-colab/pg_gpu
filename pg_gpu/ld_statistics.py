@@ -890,26 +890,25 @@ def _r2_tiles(r2_matrix_or_matrix, missing_data='include'):
     return tile, r2_matrix.shape[0]
 
 
-def _upper_tile_marginals(tile, m, tile_size=None, nonzero=False):
+def _upper_tile_marginals(tile, m, tile_size=None, magnitudes=False):
     """Per-site sums over the pairs ``i < j`` of ``m`` sites, one tile at a
     time: each site's value sum and defined-pair count against later sites
     (its row) and against earlier sites (its column).
 
     ``tile(i0, i1, j0, j1)`` gives the values of sites ``[i0, i1)`` against
     ``[j0, j1)`` and which pairs are defined (an undefined value is 0).
-    Returns ``(row_sum, col_sum, row_cnt, col_cnt)``. With ``nonzero`` it
-    also returns ``(row_nz, col_nz)``, the pairs with a nonzero value; a
-    difference of their prefix sums is exact, where one of the value sums
-    is not.
+    Returns ``(row_sum, col_sum, row_cnt, col_cnt)``. With ``magnitudes``
+    it also returns ``abs_sum``, each site's row and column sums of the
+    absolute values together; it has no cancellation, so its prefix sums
+    bound the rounding error of any prefix the value marginals give.
     """
     step = min(m, tile_size or _ld_tile_size())
     row_sum = cp.zeros(m, dtype=cp.float64)
     col_sum = cp.zeros(m, dtype=cp.float64)
     row_cnt = cp.zeros(m, dtype=cp.int64)
     col_cnt = cp.zeros(m, dtype=cp.int64)
-    if nonzero:
-        row_nz = cp.zeros(m, dtype=cp.int64)
-        col_nz = cp.zeros(m, dtype=cp.int64)
+    if magnitudes:
+        abs_sum = cp.zeros(m, dtype=cp.float64)
     for i0 in range(0, m, step):
         i1 = min(i0 + step, m)
         for j0 in range(i0, m, step):
@@ -924,14 +923,14 @@ def _upper_tile_marginals(tile, m, tile_size=None, nonzero=False):
             col_sum[j0:j1] += values.sum(axis=0)
             row_cnt[i0:i1] += defined.sum(axis=1)
             col_cnt[j0:j1] += defined.sum(axis=0)
-            if nonzero:
-                is_nonzero = values != 0
-                row_nz[i0:i1] += is_nonzero.sum(axis=1)
-                col_nz[j0:j1] += is_nonzero.sum(axis=0)
-                del is_nonzero
+            if magnitudes:
+                size = cp.abs(values)
+                abs_sum[i0:i1] += size.sum(axis=1)
+                abs_sum[j0:j1] += size.sum(axis=0)
+                del size
             del values, defined
-    if nonzero:
-        return row_sum, col_sum, row_cnt, col_cnt, row_nz, col_nz
+    if magnitudes:
+        return row_sum, col_sum, row_cnt, col_cnt, abs_sum
     return row_sum, col_sum, row_cnt, col_cnt
 
 
@@ -947,8 +946,8 @@ def _omega_from_tiles(tile, m, tile_size=None):
     """
     if m < 2:
         return float('nan')
-    row_sum, col_sum, row_cnt, col_cnt, row_nz, col_nz = _upper_tile_marginals(
-        tile, m, tile_size, nonzero=True)
+    row_sum, col_sum, row_cnt, col_cnt, abs_sum = _upper_tile_marginals(
+        tile, m, tile_size, magnitudes=True)
 
     keep = cp.where(row_cnt + col_cnt > 0)[0]
     m = int(keep.size)
@@ -956,7 +955,7 @@ def _omega_from_tiles(tile, m, tile_size=None):
         return float('nan')
     row_sum, col_sum = row_sum[keep], col_sum[keep]
     row_cnt, col_cnt = row_cnt[keep], col_cnt[keep]
-    row_nz, col_nz = row_nz[keep], col_nz[keep]
+    abs_sum = abs_sum[keep]
 
     # partition points l = 3..m-2 (matching diploSHIC)
     last = cp.arange(3, m - 1) - 1
@@ -964,20 +963,21 @@ def _omega_from_tiles(tile, m, tile_size=None):
     row_prefix = cp.cumsum(row_sum)
     col_cnt_prefix = cp.cumsum(col_cnt)
     row_cnt_prefix = cp.cumsum(row_cnt)
-    col_nz_prefix = cp.cumsum(col_nz)
-    row_nz_prefix = cp.cumsum(row_nz)
 
     # left block: pairs i < j < l; cross block: i < l <= j
     left_sum = col_prefix[last]
     left_count = col_cnt_prefix[last]
     cross_sum = row_prefix[last] - left_sum
     cross_count = row_cnt_prefix[last] - left_count
-    # A cross block of only zero values sums to exactly 0, but the
-    # difference of two prefix sums leaves rounding noise of either sign; a
-    # positive one would divide into a huge omega. The nonzero counts are
-    # whole numbers, so their difference says exactly whether the block has
-    # a value to sum.
-    cross_nonzero = row_nz_prefix[last] - col_nz_prefix[last]
+    # The cross sum is a difference of two prefix sums, so when its true
+    # value is 0 -- a block of zeros, or of sigma_d2 values that cancel,
+    # which small samples' coarse values often do -- what is left is
+    # rounding noise of either sign, and a positive one divides into a huge
+    # omega. Each prefix sums at most m row (or column) sums of at most m
+    # terms, so its error is below 2*m*eps times the same sums of |values|;
+    # a cross sum inside twice that bound has no known sign and the split
+    # is undefined, as it is for a true 0.
+    cross_bound = 4 * m * np.finfo(np.float64).eps * cp.cumsum(abs_sum)[last]
     total_sum = col_prefix[-1]
     total_count = col_cnt_prefix[-1]
     right_sum = total_sum - left_sum - cross_sum
@@ -986,9 +986,7 @@ def _omega_from_tiles(tile, m, tile_size=None):
     n_cross = cross_count
     within_sum = left_sum + right_sum
 
-    # An undefined pair holds 0, so a nonzero pair is a defined one and
-    # cross_nonzero > 0 implies n_cross > 0.
-    valid = (n_within > 0) & (cross_nonzero > 0) & (cross_sum > 0)
+    valid = (n_within > 0) & (n_cross > 0) & (cross_sum > cross_bound)
 
     mean_within = within_sum / n_within.astype(cp.float64)
     mean_cross = cross_sum / n_cross.astype(cp.float64)
