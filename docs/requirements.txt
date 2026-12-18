@@ -4,7 +4,7 @@ numpy
 scipy
 matplotlib
 seaborn
-cupy
+cupy-cuda12x
 scikit-allel
 tskit
 msprime
