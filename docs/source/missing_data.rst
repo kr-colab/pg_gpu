@@ -21,8 +21,11 @@ parameter with two options:
    `Haplotype Identity and Missing Data`_.
 
 **exclude**
-   Drop entire sites that have any missing data in any sample. Only
-   fully genotyped sites contribute to the result.
+   Drop sites with missing data. The rule is per statistic: a site
+   counts when the rows the statistic uses (its populations, or every
+   row when none is given) have no missing call there. In
+   ``windowed_analysis`` with two or more populations, ``n_variants``
+   counts the sites complete in every named population.
 
 Simulation testing under the standard neutral model confirms that
 ``include`` mode is unbiased under MCAR (missing completely at random)
@@ -344,6 +347,10 @@ and the mask can be swapped or removed at any time.
   for per-base normalization. This matches the denominator used by
   ``allel.sequence_diversity(is_accessible=...)``.
 
+* A BED whose contig names differ from the data's only by a leading
+  ``chr`` or by case (``chr2L`` and ``2L``) still matches by name, with
+  a ``ContigNameWarning``.
+
 * The mask stays on CPU and uses a lazy prefix-sum for O(1) range
   queries, so windowed analysis over many windows is efficient.
 
@@ -423,9 +430,14 @@ to missing data handling.
   that tile the region add up to ``n_total_sites``); else the window
   length. Every engine uses this rule, and the ``n_accessible`` column
   of the result holds that denominator for each window. A per-base
-  statistic times ``n_accessible`` is not always the raw sum: when a
-  window has sites where every call is missing, the per-base value is
-  rescaled for those sites. For raw sums, pass ``span_normalize=False``.
+  statistic times ``n_accessible`` is not always the raw sum. See the
+  rescale rule below. For raw sums, pass ``span_normalize=False``.
+* The per-base value, for windows and for the scalar functions, is
+  rescaled by ``n_variants / n_qualifying``, where a site qualifies
+  when it has enough calls for that statistic: at least 2 calls for
+  pi and theta (in each population for da), at least 1 call in each
+  population for dxy. The value is NaN when there are variants but
+  none qualifies, or when ``'exclude'`` removes every variant.
 * ``False``: return raw sum (used internally by composite statistics like
   Tajima's D, and by advanced users who need custom normalization).
 

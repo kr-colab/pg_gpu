@@ -79,12 +79,13 @@ def bridging_score(r2, window):
 
     Returns an array of length n_variants where index k holds the mean r^2
     over pairs (i, j) with i in [k-W, k) and j in [k, k+W). Indices in
-    [0, W) and [n-W, n) get NaN (window doesn't fit).
+    [0, W) and [n-W, n) get NaN (window doesn't fit). The mean skips NaN
+    pairs, which pairwise_r2 gives for a monomorphic or multiallelic site.
     """
     n = r2.shape[0]
     score = np.full(n, np.nan)
     for k in range(window, n - window):
-        score[k] = r2[k - window:k, k:k + window].mean()
+        score[k] = np.nanmean(r2[k - window:k, k:k + window])
     return score
 
 

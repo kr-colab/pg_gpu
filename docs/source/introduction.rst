@@ -43,6 +43,9 @@ What's in the box
   ``block_bootstrap`` (including the ratio-of-sums case).
 * **Windowed analysis** -- a single ``windowed_analysis`` entry point
   that fuses many of the above into a single GPU kernel pass.
+* **Biobank-scale streaming** -- ``from_zarr(streaming=...)`` gives a
+  ``StreamingHaplotypeMatrix`` or ``StreamingGenotypeMatrix`` for data
+  too big for GPU memory; see :doc:`tutorials/biobank_streaming`.
 
 Where to go next
 ----------------

@@ -16,9 +16,9 @@ haplotypes or a pseudo-phased (arbitrary assignment of alleles within
 each individual). ``from_vcf`` defaults to ``phased=False``, ``from_ts``
 to ``phased=True`` for tree sequences, and ``from_zarr`` to the flag
 that ``to_zarr`` saved in the store (``False`` for any other store).
-You can override it at load time or change it later with ``set_phased()`` 
-or ``set_unphased()``. Phase-dependent statistics warn on an unphased matrix, 
-and haploid data should always be read with ``phased=True``; see :doc:`phasing`.
+You can override it at load time or change it later with ``set_phased()``
+or ``set_unphased()``. Phase-dependent statistics warn on an unphased
+matrix; see :doc:`phasing`.
 
 The ``ploidy`` attribute is the number of rows per sample: 2 by default,
 or 1 for haploid data, where each row is one sample. ``from_zarr`` takes
@@ -26,10 +26,14 @@ it from the store, ``from_ts`` gives 1 for a tree sequence with no
 individuals or with one sample node per individual, and the raw
 constructor takes ``ploidy=``. ``to_zarr`` writes the store with the
 matrix's ploidy. The statistics that pair rows into diploid individuals
-(``heterozygosity_observed``, ``fst_weir_cockerham``, the genotype
-conversion) raise on a ``ploidy=1`` matrix. A ``ploidy=1`` matrix always
+(``heterozygosity_observed``, ``inbreeding_coefficient``,
+``fst_weir_cockerham``, the genotype conversion) raise ``ValueError`` on a
+``ploidy=1`` matrix. If the adjacent rows of a ``from_ts`` matrix with no
+individuals are the two copies of one sample, pass ``ploidy=2`` to
+``from_ts`` or set ``matrix.ploidy = 2``. A ``ploidy=1`` matrix always
 counts as phased.
- Note some analyses use genotype dosages (0, 1, 2 or -1 for missing), in which case
+
+Note some analyses use genotype dosages (0, 1, 2 or -1 for missing), in which case
 you should use ``GenotypeMatrix`` (see "HaplotypeMatrix vs GenotypeMatrix" below).
 
 .. code-block:: python
@@ -77,6 +81,8 @@ manually via ``sample_sets``:
        "pop1": [0, 1, 2, 3],
        "pop2": [4, 5, 6, 7]
    }
+   # A list that splits a sample's two rows, such as [0, 2, 4], gives
+   # UnpairedRowsWarning in the statistics that pair rows.
 
    # For a list of samples, take both rows of each
    samples = [0, 1, 5]
@@ -108,7 +114,8 @@ as well as legacy scikit-allel zarr stores. The format is auto-detected on read.
    # Region queries work on all zarr layouts
    h = HaplotypeMatrix.from_zarr("data.zarr", region="chr1:1000000-2000000")
 
-   # Chromosome-grouped stores (e.g., Ag1000G) require a region
+   # A VCF or zarr store with variants on more than one contig
+   # (e.g., Ag1000G) requires a region
    h = HaplotypeMatrix.from_zarr("ag1000g.zarr", region="3L:1-10000000")
    h = HaplotypeMatrix.from_zarr("ag1000g.zarr", region="3L")  # whole chromosome
 
@@ -463,11 +470,15 @@ regions). All four steps of the pipeline are available:
    # 2. Frobenius distance between windows' low-rank covariance reps
    d = pc_dist(result, npc=2, normalize='L1')   # 'L1' | 'L2' | None
 
-   # 3. MDS on the window-by-window distance matrix
-   coords, _ = pcoa(d, n_components=2)
+   # 3. MDS on the window-by-window distance matrix. A window pc_dist
+   #    cannot compare (too few variants, or no variation) has NaN
+   #    distances, and pcoa needs every distance, so drop such windows.
+   import numpy as np
+   ok = ~np.isnan(np.diag(d))
+   coords, _ = pcoa(d[np.ix_(ok, ok)], n_components=2)
 
    # 4. Extreme-cluster detection in MDS space (Welzl MEC)
-   corner_idx = corners(coords, prop=0.05, k=3)
+   corner_idx = np.flatnonzero(ok)[corners(coords, prop=0.05, k=3)]  # window indices
 
    # Optional: delete-1 block jackknife standard error of local PCs (standalone)
    from pg_gpu.decomposition import local_pca_jackknife
@@ -541,9 +552,10 @@ Supported fused windowed statistics:
 
 †: needs phased haplotypes, see :doc:`phasing`.
 
-The single-pass fused kernels need ``missing_data='include'``. With any
-other setting pg_gpu falls back to a slower route that computes the
-same values, so your results do not change -- only the speed.
+The single-pass fused kernels run with both ``missing_data='include'``
+and ``missing_data='exclude'``. In either mode they drop a site with an
+allele index of 8 or higher and give a ``MultiallelicCapWarning``;
+the Garud's H statistics and ``haplotype_count`` keep such sites.
 
 A windowed statistic should give you the same number as calling the
 plain function on just that window's variants. See :doc:`features` for
@@ -574,7 +586,11 @@ call works on either a ``HaplotypeMatrix`` or a ``GenotypeMatrix``.
 
    from pg_gpu import GenotypeMatrix, distance_stats
 
-   # Convert to dosages: each pair of consecutive haplotype rows is
+   # Load dosages directly from a VCF
+   gm = GenotypeMatrix.from_vcf('data.vcf.gz', region='chr1:1-1000000',
+                                samples=['ind1', 'ind2', 'ind3'])
+
+   # Or convert to dosages: each pair of consecutive haplotype rows is
    # summed into one individual's 0/1/2 alternate-allele count.
    gm = GenotypeMatrix.from_haplotype_matrix(h)
 

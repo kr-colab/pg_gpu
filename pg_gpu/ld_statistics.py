@@ -150,8 +150,12 @@ def r(counts: cp.ndarray,
     ----------
     counts : cp.ndarray, shape (N, 4)
         Haplotype counts [n11, n10, n01, n00] for each variant pair.
-    n_valid : cp.ndarray, optional
-        Valid sample counts per pair. Shape (N,).
+    n_valid : cp.ndarray or tuple, optional
+        Valid sample counts: a tuple with one ``(N,)`` array (or None) per
+        population, an ``(N, P)`` array with one column per population, or
+        one ``(N,)`` array that holds for every population. A population
+        with no size given (``None``) takes it from its counts. This
+        statistic reads the first population only.
 
     Returns
     -------
@@ -177,8 +181,12 @@ def r_squared(counts: cp.ndarray,
     ----------
     counts : cp.ndarray, shape (N, 4)
         Haplotype counts [n11, n10, n01, n00] for each variant pair.
-    n_valid : cp.ndarray, optional
-        Valid sample counts per pair. Shape (N,).
+    n_valid : cp.ndarray or tuple, optional
+        Valid sample counts: a tuple with one ``(N,)`` array (or None) per
+        population, an ``(N, P)`` array with one column per population, or
+        one ``(N,)`` array that holds for every population. A population
+        with no size given (``None``) takes it from its counts. This
+        statistic reads the first population only.
 
     Returns
     -------
@@ -205,8 +213,12 @@ def d_prime(counts: cp.ndarray,
     ----------
     counts : cp.ndarray, shape (N, 4)
         Haplotype counts [n11, n10, n01, n00] for each variant pair.
-    n_valid : cp.ndarray, optional
-        Valid sample counts per pair. Shape (N,).
+    n_valid : cp.ndarray or tuple, optional
+        Valid sample counts: a tuple with one ``(N,)`` array (or None) per
+        population, an ``(N, P)`` array with one column per population, or
+        one ``(N,)`` array that holds for every population. A population
+        with no size given (``None``) takes it from its counts. This
+        statistic reads the first population only.
 
     Returns
     -------
@@ -684,10 +696,10 @@ def zns(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     r2_matrix_or_matrix : ndarray, HaplotypeMatrix, or GenotypeMatrix
         Square r-squared matrix, or a matrix object (dispatches to
         haploid or diploid r-squared computation automatically).
-        With estimator 'r2' or 'sigma_d2', a HaplotypeMatrix goes
-        through tiled computation that avoids materializing the full
-        m×m r² matrix; 'rogers_huff' builds the full matrix, so peak
-        memory is O(m²).
+        A matrix object is read one r² tile at a time under every
+        estimator, so the full m×m r² matrix is never built; under
+        'rogers_huff' a HaplotypeMatrix is first converted to a
+        GenotypeMatrix. Only an r² array input holds the whole matrix.
     missing_data : str
         ``'include'`` (default) uses per-site valid data for frequency
         computation. ``'exclude'`` filters to sites with no missing data
@@ -767,9 +779,11 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     [0:l) and [l:m), computes mean r-squared within each block
     and between blocks. Returns max(mean_within / mean_cross).
 
-    Uses GPU prefix sums on the upper triangle to evaluate all
-    partition points without a Python loop. Matches diploSHIC's
-    convention of using upper-triangle pairs only.
+    Every block sum comes from per-site row and column sums over the
+    upper-triangle r² tiles, so all partition points are evaluated
+    without a Python loop and, except for naive 'r2' on a
+    HaplotypeMatrix or an r² array input, without an m×m matrix.
+    Matches diploSHIC's convention of using upper-triangle pairs only.
 
     Depends on haplotype phase with a haplotype estimator on a HaplotypeMatrix
     (``estimator='rogers_huff'`` and a GenotypeMatrix are the unphased alternatives); see
@@ -804,7 +818,8 @@ def omega(r2_matrix_or_matrix, missing_data='include', estimator='auto'):
     float
         Maximum omega value. NaN when fewer than 5 sites have a defined
         r-squared, or when no partition has a positive cross-partition
-        LD sum.
+        LD sum. A partition whose cross sum is not positive, or is within
+        the rounding bound of its sums, is undefined and is skipped.
 
     Notes
     -----

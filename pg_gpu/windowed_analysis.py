@@ -1564,7 +1564,8 @@ def windowed_analysis(haplotype_matrix: HaplotypeMatrix,
     Depends on haplotype phase when a phase-dependent statistic is requested;
     see :doc:`phasing`. A site with an allele index of 8 or higher is
     dropped by the fused and chunked engines (``MultiallelicCapWarning``);
-    see :doc:`multiallelic`.
+    see :doc:`multiallelic`. This cap does not apply to the Garud
+    statistics or ``haplotype_count``, which use every site.
 
     Parameters
     ----------
@@ -1624,7 +1625,8 @@ def windowed_analysis(haplotype_matrix: HaplotypeMatrix,
         then `regions = pd.DataFrame({'start': [1000, 8000], 'end': [5000, 9000]})`.
         Any number of regions can be specified. Region intervals are treated as half open,
         so a window spans [start, end). If 'snp' is given, then `window_size` counts the
-        number of variants.
+        number of variants. On a ``StreamingHaplotypeMatrix`` only 'bp' is
+        available; 'snp' and 'regions' raise ``NotImplementedError``.
     **kwargs
         ``regions`` (with ``window_type='regions'``) is read by whichever
         engine serves the request. The other WindowedAnalyzer parameters (``ld_bins``,
@@ -2935,6 +2937,12 @@ def windowed_statistics_fused(haplotype_matrix: HaplotypeMatrix,
         The allele cap is judged per group in the same way, in both modes.
     chrom : str or int, optional
         Chromosome label emitted in the ``chrom`` output column.
+    var_starts, var_stops : cp.ndarray of int, optional
+        For SNP windows: the first and one-past-last variant index of each
+        window, on the variant axis before any ``'exclude'`` filter. When
+        given, they set which variants each window holds; the window
+        bounds of the output still come from ``bp_bins`` (or the
+        explicit start and stop arrays).
 
     Returns
     -------

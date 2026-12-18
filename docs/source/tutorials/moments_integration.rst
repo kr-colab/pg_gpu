@@ -87,6 +87,9 @@ The core change between a ``moments.LD`` workflow and a ``pg_gpu``-accelerated w
            r_bins=r_bins,
        )
 
+   # A VCF with more than one contig raises a ValueError; pass
+   # region="chr1" (or "chr1:start-end") to pick one contig.
+
    # Step 2: Bootstrap means and variance-covariance (moments, unchanged)
    mv = moments.LD.Parsing.bootstrap_data(ld_stats)
 

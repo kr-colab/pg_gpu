@@ -907,14 +907,18 @@ class HaplotypeMatrix:
         backend : {'auto', 'host', 'kvikio'}, optional
             Streaming chunk-fetch backend. ``'kvikio'`` decodes the
             store's codec on the GPU via ``kvikio + nvCOMP``; only
-            works when ``call_genotype``'s codec is in the
-            nvCOMP-supported list (zstd, blosc, lz4, deflate) and
-            the sample-axis chunking is bio2zarr-shaped (sample chunk
-            smaller than the full sample axis). ``'host'`` is the
-            host-buffer fallback. ``'auto'`` (default) picks
-            ``'kvikio'`` when both conditions hold and warns +
-            ``'host'`` when chunks are whole-sample-axis (the kvikio
-            path gives no speedup at that chunking).
+            works on a zarr v3 store whose ``call_genotype`` codec is
+            in the nvCOMP-supported list (zstd, blosc, lz4, deflate)
+            and whose sample-axis chunking is bio2zarr-shaped (sample
+            chunk smaller than the full sample axis). On a zarr v2
+            store or an unsupported codec, ``'kvikio'`` raises
+            ``ValueError``. ``'host'`` is the host-buffer fallback.
+            ``'auto'`` (default) picks ``'kvikio'`` when all these
+            conditions hold. Otherwise it uses ``'host'``: with a
+            ``KvikioUnavailableWarning`` for a large zarr v2 store,
+            and with a ``BadlyChunkedWarning`` for a large store whose
+            chunks are whole-sample-axis (the kvikio path gives no
+            speedup at that chunking).
         fields : list of str, optional
             VCF FORMAT/INFO tags to load alongside genotypes (e.g.
             ``['GQ', 'DP', 'MQ']``). Each tag is auto-resolved from the

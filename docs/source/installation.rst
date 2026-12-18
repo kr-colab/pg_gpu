@@ -12,7 +12,7 @@ Requirements
   into an environment you already manage -- see
   `Installation into an Existing Environment`_)
 
-Everything else (Python 3.12, CuPy, NumPy, SciPy, the matching CUDA
+Everything else (Python 3.12 or later, CuPy, NumPy, SciPy, the matching CUDA
 toolchain) is pinned and installed by ``pixi`` from ``pixi.lock``. We
 recommend pixi -- not out of caprice, but because building CuPy / CUDA
 extensions reproducibly is otherwise painful: pixi pulls a portable

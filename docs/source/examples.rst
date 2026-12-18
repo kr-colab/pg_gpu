@@ -20,10 +20,11 @@ one statistic from each major module.
    # Load VCF data. Let's assume the VCF is phased.
    h = HaplotypeMatrix.from_vcf("example.vcf", phased=True)
 
-   # Define populations
+   # Define populations by haplotype row: sample i is rows 2i and 2i + 1,
+   # so CEU is samples 0 to 2 and YRI is samples 3 to 5
    h.sample_sets = {
-       "CEU": [0, 1, 2, 3, 4],
-       "YRI": [5, 6, 7, 8, 9]
+       "CEU": [0, 1, 2, 3, 4, 5],
+       "YRI": [6, 7, 8, 9, 10, 11]
    }
 
    # Diversity

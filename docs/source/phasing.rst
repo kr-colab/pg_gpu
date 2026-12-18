@@ -211,7 +211,7 @@ haplotypes.
 This same caveat applies to any statistic given a custom-made list of indices
 from a ``HaplotypeMatrix`` to define a population. Populations from
 ``load_pop_file`` always contain whole individuals. In the example below, you
-would get a different answer depending on whether the ``Haplotype_Matrix`` is
+would get a different answer depending on whether the ``HaplotypeMatrix`` is
 truly phased or not. However, no warning will be given.
 
 .. code-block:: python

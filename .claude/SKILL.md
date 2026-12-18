@@ -80,8 +80,12 @@ h = HaplotypeMatrix.from_vcf("data.vcf.gz", ancestral="AA")
 h = HaplotypeMatrix.from_vcf("polarized.vcf.gz", polarized=True)   # or h.set_polarized()
 ```
 
-**Diploid VCFs**: loaded as 2×n_samples haplotypes (treated as phased).
-For unphased/diploid analyses use `GenotypeMatrix.from_vcf()` instead.
+**Diploid VCFs**: loaded as 2×n_samples haplotypes with `phased=False`
+(the default). Phase-dependent statistics (ihs, nsl, xpehh, Garud's H,
+r²) then emit `UnphasedDataWarning`. For phased data, load with
+`from_vcf(..., phased=True)` or call `h.set_phased()`; see the Phasing
+page (`docs/source/phasing.rst`). For unphased/diploid analyses use
+`GenotypeMatrix.from_vcf()` instead.
 
 ### From Zarr (preferred for large datasets)
 
@@ -175,16 +179,18 @@ on the store. The two paths:
   Requires: a `call_genotype` codec the GPU decoder supports
   (`zstd`, `blosc`, `lz4`, or `deflate` — bio2zarr defaults to `zstd`)
   **and** sample-axis chunking that is smaller than the full sample
-  axis. bio2zarr's `sample_chunk ~= 1000` is the canonical shape.
+  axis. bio2zarr's `sample_chunk ~= 1000` is the canonical shape. The
+  store must also be zarr v3: a v2 store decodes on the CPU.
 - **`'host'`** — reads each chunk through the source's host-buffer
   pipeline, then copies to the GPU. The fallback when the kvikio
   preconditions aren't met. Still uses the same prefetch thread, so
   the next chunk's read overlaps the current chunk's compute.
 
-`'auto'` picks `'kvikio'` when both codec and chunking are supported,
-falls back to `'host'` otherwise, and warns
-(`BadlyChunkedWarning`) on whole-sample-axis chunked stores ≥1 GiB so
-you know to rewrite. Explicit `backend='kvikio'` on an unsupported
+`'auto'` picks `'kvikio'` when the store is zarr v3 and both codec and
+chunking are supported, and falls back to `'host'` otherwise. On a large
+store it warns so you know to rewrite: `KvikioUnavailableWarning` for a
+zarr v2 store, `BadlyChunkedWarning` for whole-sample-axis chunking.
+Explicit `backend='kvikio'` on an unsupported
 store raises `ValueError`; explicit `backend='host'` skips the codec
 probe entirely.
 
@@ -192,10 +198,11 @@ Re-encoding for kvikio (one-time, after which loads are dramatically
 faster on biobank-scale stores):
 
 ```python
-# bio2zarr-shaped chunking unlocks the kvikio fast path. The defaults
-# in HaplotypeMatrix.vcf_to_zarr already produce bio2zarr layout; an
-# older sgkit/scikit-allel store may need a re-encode via:
-HaplotypeMatrix.vcf_to_zarr("data.vcf.gz", "data.zarr", worker_processes=8)
+# kvikio needs a zarr v3 store with bio2zarr-shaped chunking.
+# vcf_to_zarr gives bio2zarr chunking but writes zarr v2 by default,
+# so pass zarr_format=3:
+HaplotypeMatrix.vcf_to_zarr("data.vcf.gz", "data.zarr", worker_processes=8,
+                            zarr_format=3)
 ```
 
 `prefetch=1` (default) runs the chunk reads on a daemon thread so the
@@ -207,12 +214,12 @@ correctness difference, just no overlap.
 
 Pairwise / cross-window statistics need every variant in scope at the
 same time and **cannot** run chunk-by-chunk: `h.pairwise_r2`,
-`h.locate_unlinked`, `h.windowed_r_squared`'s full r² heatmap form,
-`relatedness.grm`, and `relatedness.ibs`. Calling these on a
-`StreamingHaplotypeMatrix` raises. The escape hatch is `.materialize`.
-`grm` / `ibs` take a `GenotypeMatrix` only, so materialize a genotype
-stream (`GenotypeMatrix.from_zarr(..., streaming='always')`) for those
-two -- a materialized haplotype stream still raises `TypeError`:
+`h.locate_unlinked`, and `h.windowed_r_squared`'s full r² heatmap form.
+Calling these on a `StreamingHaplotypeMatrix` raises. The escape hatch
+is `.materialize`. `relatedness.grm` and `relatedness.ibs` are not in
+this list: they run directly on a genotype stream
+(`GenotypeMatrix.from_zarr(..., streaming='always')`), and raise
+`TypeError` on any haplotype matrix.
 
 ```python
 # Pull a 5 Mb sub-region into one eager HaplotypeMatrix on the GPU.
@@ -318,13 +325,13 @@ print(amask.count_accessible(start, end)) # callable bases in [start, end)
 print(amask.is_accessible_at(1_234_567))  # single position lookup
 
 # Attach to a HaplotypeMatrix — sets n_total_sites to the count of accessible
-# bases in the matrix's [chrom_start, chrom_end] range. Does NOT filter
-# variants out; the mask only changes the denominator for span-normalized
-# stats and pairwise comparisons.
+# bases in the matrix's [chrom_start, chrom_end] range, and hides variants
+# outside the mask from h.haplotypes / h.positions. The original data is
+# kept; remove_accessible_mask() restores all variants.
 h.set_accessible_mask(amask)              # accepts AccessibleMask, ndarray, or BED path
-# When mask_or_path is a BED file path, chrom is REQUIRED to pick the
-# right contig out of the BED. Passing chrom with a ready AccessibleMask
-# is allowed but ignored.
+# When mask_or_path is a BED file with more than one contig, chrom is
+# REQUIRED to pick the right one (ValueError without it); a one-contig BED
+# needs none. Passing chrom with a ready AccessibleMask is allowed but ignored.
 h.set_accessible_mask("access.bed", chrom='3L')
 
 # Loaders accept it directly
@@ -506,6 +513,8 @@ wa = WindowedAnalyzer(
     missing_data='include',
 )
 df = wa.compute(h)
+# wa.compute keeps '<stat>_<pop>' column names even for one population
+# ('pi_pop1'); only the windowed_analysis function strips the suffix.
 # also: wa.compute_region(h, chrom, start, end) for a sub-region call.
 # For a StreamingHaplotypeMatrix, use the convenience function above —
 # it dispatches on the streaming type and tiles over the source chunks.
@@ -522,15 +531,19 @@ fused = windowed_statistics_fused(
 ```
 
 Supported fused stats: single-pop `pi`, `theta_w`, `tajimas_d`,
-`segregating_sites`, `singletons`; two-pop `fst`, `fst_hudson`, `fst_wc`,
-`dxy`, `da`; selection `garud_h1`, `garud_h12`, `garud_h123`, `garud_h2h1`,
-`mean_nsl`.
+`segregating_sites`, `singletons`, `theta_h`, `theta_l`, `fay_wu_h`,
+`normalized_fay_wu_h`, `zeng_e`, `zeng_dh`, `max_daf`, `het_expected`;
+two-pop `fst`, `fst_hudson`, `fst_wc`, `dxy`, `da`; selection `garud_h1`,
+`garud_h12`, `garud_h123`, `garud_h2h1`, `haplotype_count`, `mean_nsl`;
+LD `zns`, `omega`, `mu_ld`; diploSHIC / RAiSD `mu_var`, `mu_sfs`,
+`daf_hist`, `snp_dist_mean`, `snp_dist_var`, `snp_dist_min`,
+`snp_dist_max`, `dist_var`, `dist_skew`, `dist_kurt`.
 
 Quick plot of a windowed scan:
 
 ```python
 fig, ax = plt.subplots(figsize=(12, 3))
-ax.plot(df['center'], df['pi'], lw=0.6)
+ax.plot(df['center'], df['pi_pop1'], lw=0.6)   # WindowedAnalyzer column name
 ax.set_xlabel('position (bp)')
 ax.set_ylabel(r'$\pi$')
 ax.margins(x=0)
@@ -582,7 +595,11 @@ from pg_gpu import selection
 # ihs / nsl take phased data with any allele count. They return one
 # score per variant on {0,1}-coded data, or (n_variants, K-1) -- one
 # column per alternate allele code -- when higher codes are present.
-# Filter first for the classic 1-D scan.
+# Filter first for the classic 1-D scan. The scans emit
+# UnphasedDataWarning unless the matrix is phased: load with
+# from_vcf(..., phased=True) or mark it as below. Polarize with
+# ancestral='AA' on load, or they also emit UnpolarizedDataWarning.
+h.set_phased()
 h_bi = h.restrict_to_biallelic()
 
 ihs     = selection.ihs(h_bi)
@@ -778,6 +795,6 @@ Notes:
 4. **Matrices live on the GPU.** Loaders (`from_vcf`, `from_zarr`) return GPU-resident matrices; all stat functions also auto-`transfer_to_gpu()` on the eager classes if a caller hand-constructed one from numpy. You almost never need to call the transfer methods yourself. To hand a result to pandas / seaborn / matplotlib, call `.get()` on the returned cupy array — that's the device-to-host step. `StreamingHaplotypeMatrix` has no `transfer_to_*` methods (it manages chunk-by-chunk residency); pass it straight to the stat functions.
 5. **Selection scan output shape**: `ihs` / `nsl` return `(n_variants,)` on {0,1}-coded data and `(n_variants, K-1)` (one column per alternate allele code) otherwise. `h.restrict_to_biallelic()` gives the classic 1-D scan on {0,1} codes, but it preserves codes -- a surviving `{0,2}` site still forces the 2-D form. `standardize_by_allele_count` takes 1-D input; standardize each column against its own allele count.
 6. **`span_normalize`**: default `True`; requires `chrom_start` / `chrom_end`, an `accessible_bed`, or `h.set_accessible_mask(...)` for meaningful per-base estimates.
-7. **Streaming dispatch**: `streaming='never'` raises `MemoryError` when the matrix would exceed 50 % of free GPU memory. Use `streaming='auto'` for unknown-size loads — `windowed_analysis`, `diversity.*`, `sfs.sfs` / `joint_sfs`, and `selection.*` dispatch on the streaming matrix automatically. Pairwise / cross-window kernels (`pairwise_r2`, `locate_unlinked`, the full-r² heatmap form of `windowed_r_squared`, `grm`, `ibs`) cannot run streaming — call `.materialize(region=(lo, hi))` to pull a sub-region into an eager matrix for those. `grm` / `ibs` take a `GenotypeMatrix` only: materialize a genotype stream, not a haplotype stream, for those two.
+7. **Streaming dispatch**: `streaming='never'` raises `MemoryError` when the matrix would exceed 50 % of free GPU memory. Use `streaming='auto'` for unknown-size loads — `windowed_analysis`, `diversity.*`, `sfs.sfs` / `joint_sfs`, and `selection.*` dispatch on the streaming matrix automatically. Pairwise / cross-window kernels (`pairwise_r2`, `locate_unlinked`, the full-r² heatmap form of `windowed_r_squared`) cannot run streaming — call `.materialize(region=(lo, hi))` to pull a sub-region into an eager matrix for those. `grm` / `ibs` run streaming on a genotype stream (`GenotypeMatrix.from_zarr(..., streaming='always')`) and raise `TypeError` on any haplotype matrix.
 8. **`fields=` is eager-only**: passing `fields=['DP', 'GQ', ...]` raises `NotImplementedError` whenever the load takes the streaming path (always under `streaming='always'`; under `streaming='auto'` only when the matrix would not fit eagerly). For larger regions, skip the loader and read `call_<TAG>` / `variant_<TAG>` directly with `zarr.open(...)`.
 9. **Shared GPUs**: if CuPy lands on a saturated device the load OOMs even when other GPUs are free. Set `CUDA_VISIBLE_DEVICES=N` before importing pg_gpu.

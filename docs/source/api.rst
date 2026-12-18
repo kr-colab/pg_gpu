@@ -41,11 +41,14 @@ matrix; see :doc:`tutorials/biobank_streaming` for the end-to-end
 pattern and the VCF-to-VCZ conversion step. ``HaplotypeMatrix.from_zarr``
 reads diploid and haploid stores (a ploidy axis of 2 or 1);
 ``GenotypeMatrix.from_zarr`` needs diploid genotypes. Polyploid stores
-are rejected.
+are rejected. A store that holds both haploid and diploid samples (for
+example males on the X, which bio2zarr pads with ``-2``) raises
+``ValueError``. On the streaming path each chunk is checked as it is
+read, so this error can come partway through a scan.
 
 .. autoclass:: pg_gpu.streaming_matrix.StreamingHaplotypeMatrix
    :members: iter_gpu_chunks, materialize, num_haplotypes, num_variants,
-             chrom, chrom_start, chrom_end, sample_sets, align_bp,
+             chrom, chrom_start, chrom_end, sample_sets,
              phased, set_phased, set_unphased, ploidy,
              polarized, set_polarized, set_unpolarized,
              compute_ld_statistics_gpu_single_pop,
@@ -54,7 +57,7 @@ are rejected.
 
 .. autoclass:: pg_gpu.streaming_matrix.StreamingGenotypeMatrix
    :members: iter_gpu_chunks, materialize, num_individuals, num_variants,
-             chrom, chrom_start, chrom_end, sample_sets, align_bp
+             chrom, chrom_start, chrom_end, sample_sets
    :show-inheritance:
 
 .. autoclass:: pg_gpu.zarr_source.ZarrGenotypeSource
@@ -115,6 +118,15 @@ you have already understood and leave the rest on::
 .. autoclass:: pg_gpu.BadlyChunkedWarning
    :show-inheritance:
 
+.. autoclass:: pg_gpu.KvikioUnavailableWarning
+   :show-inheritance:
+
+.. autoclass:: pg_gpu.UnpairedRowsWarning
+   :show-inheritance:
+
+.. autoclass:: pg_gpu.ContigNameWarning
+   :show-inheritance:
+
 LD Statistics
 -------------
 
@@ -131,6 +143,14 @@ Core Functions
 
 .. autofunction:: pg_gpu.ld_statistics.r_squared
 
+.. autofunction:: pg_gpu.ld_statistics.d_prime
+
+.. autofunction:: pg_gpu.ld_statistics.rogers_huff_r
+
+.. autofunction:: pg_gpu.ld_statistics.rogers_huff_r_squared
+
+.. autofunction:: pg_gpu.ld_statistics.r2_matrix_diploid
+
 Convenience Functions
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -145,6 +165,16 @@ Convenience Functions
 .. autofunction:: pg_gpu.ld_statistics.omega
 
 .. autofunction:: pg_gpu.ld_statistics.mu_ld
+
+Aliases
+~~~~~~~
+
+``zns_diploid`` and ``omega_diploid`` are the same functions as ``zns``
+and ``omega``.
+
+.. autofunction:: pg_gpu.ld_statistics.zns_diploid
+
+.. autofunction:: pg_gpu.ld_statistics.omega_diploid
 
 Population Specifications
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -264,6 +294,7 @@ Single Population
 .. autofunction:: pg_gpu.sfs.sfs_folded
 .. autofunction:: pg_gpu.sfs.sfs_scaled
 .. autofunction:: pg_gpu.sfs.sfs_folded_scaled
+.. autofunction:: pg_gpu.diversity.project_sfs
 
 Joint (Two-Population)
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -369,6 +400,16 @@ or want to recompute one stage with different parameters.
    :members: windows, n_windows
    :show-inheritance:
 
+Accessibility Masks
+-------------------
+
+.. autoclass:: pg_gpu.AccessibleMask
+   :members:
+   :show-inheritance:
+
+.. autofunction:: pg_gpu.bed_to_mask
+.. autofunction:: pg_gpu.parse_bed
+
 Relatedness and Kinship
 -----------------------
 
@@ -387,6 +428,10 @@ launch processes all windows in parallel.
 
 .. autofunction:: pg_gpu.windowed_analysis.windowed_statistics_fused
 
+.. autoclass:: pg_gpu.WindowedAnalyzer
+   :members:
+   :show-inheritance:
+
 Supported Fused Windowed Statistics
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -395,11 +440,21 @@ Single-population (one kernel launch for all):
 - ``pi`` -- nucleotide diversity
 - ``theta_w`` -- Watterson's theta
 - ``tajimas_d`` -- Tajima's D
-- ``segregating_sites`` -- count of segregating sites
-- ``singletons`` -- count of singletons
+- ``segregating_sites`` -- number of mutations (a site with 3 alleles counts as 2)
+- ``singletons`` -- number of alternate alleles seen exactly once in the window
 - ``theta_h``, ``theta_l`` -- Fay & Wu's theta_H and Zeng's theta_L
 - ``fay_wu_h``, ``normalized_fay_wu_h``, ``zeng_e``, ``zeng_dh`` -- neutrality tests
 - ``max_daf`` -- frequency of the most common alternate allele
+
+Other single-population summaries:
+
+- ``het_expected`` -- mean per-site expected heterozygosity
+- ``daf_hist`` -- histogram of alternate-allele frequencies, scaled to sum to 1
+- ``mu_sfs`` -- fraction of variable alleles at the very low or very high end of the frequency range
+- ``mu_var`` -- variant density
+- ``snp_dist_mean``, ``snp_dist_var``, ``snp_dist_min``, ``snp_dist_max`` -- inter-SNP spacing summaries
+- ``zns``, ``omega``, ``mu_ld`` -- LD summaries
+- ``dist_var``, ``dist_skew``, ``dist_kurt`` -- moments of the pairwise-distance distribution
 
 Two-population (one kernel launch for all):
 
@@ -412,6 +467,7 @@ Two-population (one kernel launch for all):
 Selection scan statistics:
 
 - ``garud_h1``, ``garud_h12``, ``garud_h123``, ``garud_h2h1`` -- Garud's H statistics per window (exact per-window haplotype hashing + GPU sort; no limit on haplotype count; EM frequencies in windows with missing calls, see :doc:`missing_data`)
+- ``haplotype_count`` -- number of distinct haplotypes per window
 - ``mean_nsl`` -- mean nSL per window (per-site nSL + scatter binning)
 
 Structure / dimensionality reduction:

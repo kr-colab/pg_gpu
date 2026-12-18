@@ -54,6 +54,19 @@ A recode drops the sites with no known ancestral allele and emits an
 marked polarized raises if it would move code 0, so a matrix is not
 polarized twice by mistake.
 
+Some notes on the recode:
+
+* It keeps ``chrom_start``, ``chrom_end``, the accessible mask and
+  ``n_total_sites``. A per-base statistic still divides by bases that
+  include the dropped sites.
+* ``from_zarr(ancestral=...)`` needs a store with the arrays
+  ``variant_<tag>`` and ``variant_allele``, as ``vcf_to_zarr`` writes.
+  A store without them, such as most stores that ``to_zarr`` writes,
+  raises ``ValueError``.
+* With ``ancestral_lowercase_known=False``, a lower-case (low-confidence)
+  ancestral allele counts as unknown. The default reads it as known.
+* A value in the Ensembl form ``A|||`` is read up to the first ``|``.
+
 Which statistics read the derived state
 ---------------------------------------
 
