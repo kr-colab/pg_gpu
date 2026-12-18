@@ -1,0 +1,56 @@
+cff-version: 1.2.0
+message: >-
+  If you use pg_gpu, please cite the preprint below and the version of the
+  software you used.
+title: pg_gpu
+type: software
+abstract: GPU-accelerated population genetics statistics.
+license: MIT
+repository-code: https://github.com/kr-colab/pg_gpu
+url: https://pg-gpu.readthedocs.io
+keywords:
+  - population genetics
+  - GPU
+  - CuPy
+  - CUDA
+  - statistics
+authors: &authors
+  - given-names: Nathaniel S.
+    family-names: Pope
+    orcid: https://orcid.org/0000-0001-8409-7812
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+  - given-names: Angel G.
+    family-names: Rivera-Colón
+    orcid: https://orcid.org/0000-0001-9097-3241
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+  - given-names: Ananya
+    family-names: Kapoor
+    orcid: https://orcid.org/0000-0002-4648-7649
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+  - given-names: Kevin
+    family-names: Korfmann
+    orcid: https://orcid.org/0000-0001-8869-8949
+    affiliation: Department of Biology, University of Pennsylvania
+  - given-names: Murillo F.
+    family-names: Rodrigues
+    orcid: https://orcid.org/0000-0001-7508-1384
+    affiliation: Oregon National Primate Research Center, Oregon Health & Science University
+  - given-names: Scott T.
+    family-names: Small
+    orcid: https://orcid.org/0000-0002-8585-937X
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+  - given-names: Anastasia A.
+    family-names: Teterina
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+  - given-names: Andrew D.
+    family-names: Kern
+    orcid: https://orcid.org/0000-0003-4381-4680
+    affiliation: Institute of Ecology and Evolution, University of Oregon
+preferred-citation:
+  type: article
+  title: GPU accelerated population genetics statistics using pg_gpu
+  authors: *authors
+  journal: bioRxiv
+  year: 2026
+  doi: 10.64898/2026.05.29.728868
+  url: https://doi.org/10.64898/2026.05.29.728868
