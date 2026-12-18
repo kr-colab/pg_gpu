@@ -1,8 +1,28 @@
 Changelog
 =========
 
-Unreleased
-----------
+v0.2.0
+------
+
+This release fixes many bugs found since 0.1.0, and some results
+change. If you compare with results from 0.1.0, read
+`Results that change even for two-allele data`_ first.
+
+The main changes:
+
+* Sites with more than two alleles are handled correctly throughout,
+  and a statistic that needs two-allele sites says how many it drops
+  (``BiallelicOnlyWarning``).
+* ``HaplotypeMatrix`` records its ``ploidy``, ``phased`` and
+  ``polarized`` state. A statistic that depends on phase or on the
+  ancestral allele warns when the matrix is not marked, and
+  ``from_vcf`` and ``from_zarr`` take ``ancestral=`` to polarize.
+* ``windowed_analysis`` gives each population its own columns and
+  applies ``missing_data='exclude'`` to each statistic's own
+  populations. Its engines no longer copy the matrix, and the LD and
+  distance statistics hold one window, tile or block at a time.
+* ``moments_ld.compute_ld_statistics`` now defaults to
+  ``use_genotypes=True``, as moments does.
 
 Polarize by an ancestral-allele tag
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -499,6 +519,30 @@ Read this section if you are comparing against older pg_gpu results.
   returns 0 (after the unpaired-rows warning) where it used to fall
   back to a haploid estimate. One row is half an individual and gives
   the diploid analysis no within-population variance to estimate.
+
+* Undefined two-locus LD pairs are now NaN, not 0.0. A DD, Dz or
+  ``pi2`` pair with too few samples called at both sites has no
+  estimate. The per-pair functions and the CUDA kernels returned 0.0
+  for it, so it read as a real zero and lowered any mean over the
+  pairs; in the genotype path one such pair could also make a whole
+  distance bin NaN. Every implementation now returns NaN for such a
+  pair. The binned means of ``compute_ld_statistics`` skip it and divide
+  by the count of defined pairs, and the sums that ``moments_ld`` gives
+  to moments leave it out.
+* ``ld_statistics.pi2`` now returns the symmetric statistic for every
+  index pattern. It averaged its terms for the ``(i, i, k, k)`` pattern
+  but returned one raw term for the others, so one function gave
+  different kinds of value by pattern. ``pi2`` does not change when its
+  two loci, or the two populations at one locus, change places, so it
+  now averages its terms over those swaps. The two-population pipeline
+  uses patterns whose terms are equal, so its values do not change.
+* **Behavior change.** ``moments_ld.compute_ld_statistics`` now defaults
+  to ``use_genotypes=True``, the default of
+  ``moments.LD.Parsing.compute_ld_statistics``. It defaulted to
+  ``False``, so changing only the import between moments and pg_gpu
+  changed the estimator, from genotype counts to haplotype counts, with
+  differences up to about 119% in the Dz statistics. Pass
+  ``use_genotypes=False`` for the haplotype estimator.
 
 ``GenotypeMatrix.from_vcf`` takes ``region=`` and ``samples=``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1244,6 +1288,20 @@ Bug fixes
   engines' own handling. It now checks for a site that exists but is
   left with no complete call before the "no derived allele anywhere"
   check, and returns NaN there.
+* ``GenotypeMatrix.from_zarr`` on the streaming path dropped
+  ``accessible_bed``, so ``grm`` and ``ibs`` on a
+  ``StreamingGenotypeMatrix`` ran over every site. The streaming
+  loaders now apply the mask.
+* A zarr v2 store, the bio2zarr default, cannot be decoded on the GPU,
+  but it could reach the kvikio fetcher and fail during the read. The
+  kvikio fetcher is now used only for a zarr v3 store with a codec that
+  nvCOMP decodes. ``backend='auto'`` takes the host fetcher for any other
+  store, with a ``KvikioUnavailableWarning`` for a large one, and
+  ``backend='kvikio'`` on such a store raises a ``ValueError`` that says
+  a zarr v3 store is needed.
+* ``genetic_relatedness`` on a ``StreamingGenotypeMatrix`` failed with an
+  ``AttributeError``. It now raises the ``TypeError`` that an eager
+  ``GenotypeMatrix`` gets: the statistic needs haplotype rows.
 
 New warnings
 ~~~~~~~~~~~~
@@ -1270,7 +1328,19 @@ New warnings
   two rows together. The row-validation entry above says when it
   fires.
 * ``MultiallelicCapWarning`` -- a windowed calculation skipped sites
-  with more than 8 alleles. You will not see this with DNA.
+  with an allele index of 8 or higher, which its kernels cannot count.
+  You will not see this with DNA.
+* ``HaploidDataWarning`` -- a loaded dataset is polymorphic but has no
+  heterozygous call. That is what hemizygous samples (males on the X)
+  coded as diploid homozygotes look like, and also what a fully inbred
+  panel looks like. If the samples are hemizygous, treating them as
+  diploid doubles their haplotype count and biases every statistic.
+* ``KvikioUnavailableWarning`` -- ``backend='auto'`` chose the host
+  fetcher because the store cannot be decoded on the GPU, most often a
+  zarr v2 store. Encoding the store as zarr v3 enables the GPU decode.
+* ``UnphasedDataWarning``, ``UnpolarizedDataWarning``,
+  ``UnknownAncestralWarning`` and ``ContigNameWarning`` are described in
+  their own sections above.
 
 Removed
 ~~~~~~~
