@@ -599,9 +599,8 @@ Fused Windowed Statistics
 -------------------------
 
 The ``windowed_analysis()`` function computes statistics across all genomic
-windows in a single GPU pass via fused CUDA kernels. That fast path
-needs ``missing_data='include'``. With any other setting pg_gpu quietly
-falls back to a slower route that produces the same numbers.
+windows in a single GPU pass via fused CUDA kernels. Both
+``missing_data`` modes use these kernels.
 
 .. list-table::
    :header-rows: 1
@@ -631,6 +630,9 @@ falls back to a slower route that produces the same numbers.
        window
    * - ``max_daf``
      - Frequency of the most common alternate allele in the window
+   * - ``het_expected``
+     - Mean of the per-site expected heterozygosity, over the sites in the
+       window that have a defined value
    * - ``fst``, ``fst_hudson``
      - Hudson's FST per window
    * - ``fst_wc``
@@ -652,8 +654,7 @@ falls back to a slower route that produces the same numbers.
        of alternate-allele frequencies in the window, scaled to sum to 1.
        ``mu_sfs`` is the fraction of variable alleles sitting at the very
        low or very high end of the frequency range, and is NaN for a
-       window with nothing variable in it. Both need
-       ``missing_data='include'``.
+       window with nothing variable in it.
    * - ``snp_dist_mean``, ``snp_dist_var``, ``snp_dist_min``, ``snp_dist_max``
      - Inter-SNP spacing summaries per window
    * - ``dist_var``, ``dist_skew``, ``dist_kurt``
@@ -669,8 +670,8 @@ includes the neutrality tests (``tajimas_d``, ``fay_wu_h``,
 each window uses the harmonic mean of its own per-site valid sample
 counts, the same quantity the plain functions use.
 
-One limit: the windowed kernels can handle at most 8 alleles at a
-single site. Anything beyond that is skipped, and a
-``MultiallelicCapWarning`` tells you how many sites that affected. DNA
-has 4 bases, so in practice this never comes up. The plain
-``diversity`` and ``divergence`` functions have no such limit.
+One limit: the fused windowed kernels skip a site with an allele index
+of 8 or higher, and a ``MultiallelicCapWarning`` tells you how many
+sites that affected. DNA has 4 bases, so in practice this never comes
+up. Garud's H, ``haplotype_count`` and the plain ``diversity`` and
+``divergence`` functions have no such limit.

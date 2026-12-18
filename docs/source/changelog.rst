@@ -830,11 +830,6 @@ Bug fixes
 * ``diversity_stats`` returned NaN for ``fay_wus_h`` with fewer than three
   segregating sites, a gate meant only for the variance-based tests. It
   now matches ``fay_wus_h``.
-* Windowed ``fay_wu_h`` was a raw sum, not a per-base rate, when the
-  request went to the fused engine (for example together with a Garud's H
-  statistic), so the same column changed units with the rest of the
-  request. It is now per base on every engine, like ``pi`` and
-  ``theta_h``.
 * ``FrequencySpectrum.neutrality_test`` used the sample size with the
   most sites for the Achaz variance. It now uses the harmonic mean of the
   per-site sample sizes, as ``tajimas_d``, ``normalized_fay_wu_h`` and
@@ -1288,10 +1283,6 @@ Bug fixes
   engines' own handling. It now checks for a site that exists but is
   left with no complete call before the "no derived allele anywhere"
   check, and returns NaN there.
-* ``GenotypeMatrix.from_zarr`` on the streaming path dropped
-  ``accessible_bed``, so ``grm`` and ``ibs`` on a
-  ``StreamingGenotypeMatrix`` ran over every site. The streaming
-  loaders now apply the mask.
 * A zarr v2 store, the bio2zarr default, cannot be decoded on the GPU,
   but it could reach the kvikio fetcher and fail during the read. The
   kvikio fetcher is now used only for a zarr v3 store with a codec that
@@ -1308,10 +1299,11 @@ New warnings
 
 * ``BiallelicOnlyWarning`` -- something that only works on two-allele
   sites threw multiallelic sites away, and tells you how many. Comes
-  from ``patterson_d``, the ``GenotypeMatrix`` loaders and
-  ``from_haplotype_matrix``, and the LD statistics that restrict to
-  two-allele sites (``zns``, ``omega``, ``pairwise_r2``,
-  ``pairwise_LD_v``, ``locate_unlinked``, ``windowed_r_squared``).
+  from ``patterson_d``, ``FrequencySpectrum``, ``divergence.zx``, the
+  ``GenotypeMatrix`` loaders and ``from_haplotype_matrix``, and the LD
+  statistics that restrict to two-allele sites (``zns``, ``omega``,
+  ``pairwise_r2``, ``pairwise_LD_v``, ``locate_unlinked``,
+  ``windowed_r_squared``).
   The ``tally_gpu_haplotypes*`` methods keep multiallelic sites, count
   the highest allele against all others, and warn with the number of
   such sites.

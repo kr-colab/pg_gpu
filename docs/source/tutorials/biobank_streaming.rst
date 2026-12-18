@@ -50,7 +50,11 @@ The store must hold **diploid** or **haploid** genotypes (a ploidy axis
 of 2 or 1). ``HaplotypeMatrix.from_zarr`` reads both, eager and
 streaming, and gives a matrix with the store's ``ploidy``;
 ``GenotypeMatrix.from_zarr`` needs a diploid store. A polyploid store
-is rejected with a ``ValueError`` at construction time.
+is rejected with a ``ValueError`` at construction time. A store with
+both haploid and diploid samples (bio2zarr pads the haploid calls with
+``-2``, as for males on the X) also raises a ``ValueError``. On the
+streaming path that error can come partway through a scan, at the
+first chunk that holds such a call.
 
 How chunk-by-chunk accumulation works
 -------------------------------------
@@ -134,6 +138,7 @@ functions:
    )
 
    # Per-window diversity + divergence in a single streaming pass.
+   # window_size must be no larger than chunk_bp and divide it evenly.
    df = windowed_analysis(stream, window_size=100_000, step_size=100_000,
                           statistics=["pi", "theta_w", "tajimas_d",
                                        "fst", "dxy"],
@@ -225,23 +230,23 @@ Required Zarr format
 
 The streaming reader needs a VCZ store -- a bio2zarr-encoded zarr
 group with ``call_genotype``, ``variant_position``, and
-``sample_id``. The on-GPU codec decode (kvikio + nvCOMP) is enabled
+``sample_id``. The on-GPU codec decode (kvikio + nvCOMP) is used
 when:
 
+* The store is zarr v3. bio2zarr and ``HaplotypeMatrix.vcf_to_zarr``
+  write zarr v2 by default; pass ``zarr_format=3`` to ``vcf_to_zarr``
+  to write v3. A v2 store decodes on the CPU.
 * The ``call_genotype`` codec is one of zstd, blosc, lz4, deflate.
-  bio2zarr defaults to zstd, so this is usually free; other codecs
-  surface as a ``ValueError`` at construction time so the caller
-  can re-encode.
-* The ``call_genotype`` chunks are not whole-sample-axis. A store
-  written with ``sample_chunk`` equal to the full sample axis still
-  works but warns once (``BadlyChunkedWarning``) and falls back to
-  the host-buffer fetcher because the kvikio path gives no speedup
-  at that chunking.
+  bio2zarr defaults to zstd, so this is usually free.
+* The ``call_genotype`` chunks do not span the whole sample axis. At
+  that chunking the kvikio path gives no speedup.
 
-bio2zarr's defaults produce a store the streaming reader accepts;
-the warnings only fire when somebody re-encoded a VCZ store with
-non-standard arguments or converted from another zarr layout with
-``sample_chunk`` too large.
+With the default ``backend='auto'``, a store that fails one of these
+tests still loads: the reader falls back to the host fetcher with no
+error. On a large store (1 GiB or more of genotypes) a v2 store emits a
+``KvikioUnavailableWarning``, and whole-sample-axis chunks emit a
+``BadlyChunkedWarning``. Only ``backend='kvikio'`` raises a
+``ValueError``, for a v2 store or an unsupported codec.
 
 Converting a scikit-allel store
 -------------------------------

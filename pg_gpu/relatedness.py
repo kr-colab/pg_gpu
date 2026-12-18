@@ -323,9 +323,10 @@ def grm(genotype_matrix,
     GCTA's --make-grm or PLINK2's --make-rel.
 
     Formula:
-        A_ij = (1/M) * sum_k[(g_ik - 2*p_k)(g_jk - 2*p_k) / (2*p_k*(1-p_k))]
+        A_ij = (1/M_ij) * sum_k[(g_ik - 2*p_k)(g_jk - 2*p_k) / (2*p_k*(1-p_k))]
 
-    where g is genotype (0/1/2), p is allele frequency, M is number of sites.
+    where g is genotype (0/1/2), p is allele frequency, and the sum and
+    M_ij run over the polymorphic SNPs called in both i and j.
 
     This is a diploid, biallelic estimator, so it takes a GenotypeMatrix (or
     a streaming genotype matrix), which is diploid and biallelic by

@@ -63,11 +63,14 @@ The ``--pop-file`` argument expects a tab-delimited file with columns
 
 Arguments:
 
-* ``input`` -- VCF (``.vcf``, ``.vcf.gz``, ``.bcf``) or zarr store.
+* ``input`` -- VCF (``.vcf``, ``.vcf.gz``, ``.bcf``), zarr store, or
+  tree sequence (``.trees``, ``.tsz``).
 * ``--region`` -- chromosome or ``chrom:start-end``, both ends inclusive
   as in samtools.
 * ``--pop-file`` -- tab-delimited (sample, pop). Optional.
 * ``--accessible-bed`` -- BED file of accessible regions. Optional.
+* ``--ancestral TAG`` -- INFO tag with the ancestral allele (e.g. ``AA``),
+  for VCF and zarr input. Allele 0 becomes the ancestral allele. Optional.
 * ``--window-size`` -- bp window size (default: 100,000).
 * ``--step-size`` -- bp step between windows (default: 10,000).
 * ``-o``, ``--output`` -- output figure path (default: ``genome_scan.pdf``).
@@ -75,8 +78,8 @@ Arguments:
 Adding Your Own Workflow
 ------------------------
 
-The scripts in ``utils/`` are deliberately short -- under ~250 lines
-each -- and follow the same shape: parse arguments, build a
+The scripts in ``utils/`` are deliberately short and follow the same
+shape: parse arguments, build a
 ``HaplotypeMatrix``, optionally attach a mask and population
 assignments, hand the matrix to ``windowed_analysis`` (or a scalar
 statistics function), and write the result. Forking one of them is

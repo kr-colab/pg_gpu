@@ -623,7 +623,11 @@ class GenotypeMatrix:
         ValueError
             If the store has variants on more than one contig and
             ``region`` does not narrow it to one, or if ``region`` names a
-            contig that the store does not have.
+            contig that the store does not have. Also if the store has
+            both haploid and diploid samples (bio2zarr's ``-2`` ploidy
+            pad). On the streaming path this is raised only when a chunk
+            that holds the pad is read, which can be partway through a
+            scan.
         """
         if streaming not in ("auto", "always", "never"):
             raise ValueError(

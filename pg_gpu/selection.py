@@ -503,7 +503,9 @@ def ihs(haplotype_matrix: HaplotypeMatrix,
     pos : array_like, optional
         Variant positions. If None, uses haplotype_matrix.positions.
     map_pos : array_like, optional
-        Genetic map positions. If None, uses physical positions.
+        Genetic map positions. If None, uses physical positions. Must have
+        one entry per variant of the input, before any ``'exclude'`` cut;
+        otherwise a ``ValueError`` is raised.
     min_ehh : float, optional
         Minimum EHH below which to truncate IHH computation.
     min_maf : float, optional
@@ -648,7 +650,9 @@ def xpehh(haplotype_matrix: HaplotypeMatrix,
     pos : array_like, optional
         Variant positions. If None, uses haplotype_matrix.positions.
     map_pos : array_like, optional
-        Genetic map positions.
+        Genetic map positions. If None, uses physical positions. Must have
+        one entry per variant of the input, before any ``'exclude'`` cut;
+        otherwise a ``ValueError`` is raised.
     min_ehh : float, optional
         Minimum EHH threshold.
     include_edges : bool, optional

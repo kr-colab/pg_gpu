@@ -269,6 +269,10 @@ class KvikioChunkFetcher(ChunkFetcher):
     * ``kvikio`` and ``nvidia-nvcomp`` Python packages in the same
       environment as ``pg_gpu`` (the project's pixi env ships these
       by default).
+    * A zarr v3 store. A zarr v2 store's numcodecs compressor decodes
+      on the CPU, so ``backend='kvikio'`` raises ``ValueError`` on it,
+      and ``backend='auto'`` uses ``HostChunkFetcher`` (with a
+      ``KvikioUnavailableWarning`` when the store is large).
     * The VCZ store's ``call_genotype`` chunks compressed with a
       codec in nvCOMP's GPU-decode list -- currently zstd, blosc,
       lz4, or deflate. bio2zarr defaults to zstd. Other codecs
@@ -294,8 +298,9 @@ class KvikioChunkFetcher(ChunkFetcher):
     repeated failed cufile probes). Pass ``compat_mode=AUTO`` if
     the storage path is known to be GDS-capable.
 
-    Construction probes the store's ``call_genotype`` codec and
-    raises ``ValueError`` if it's not in the nvCOMP-supported list,
+    Construction checks the zarr format and probes the store's
+    ``call_genotype`` codec. It raises ``ValueError`` on a zarr v2
+    store or a codec not in the nvCOMP-supported list,
     rather than silently returning incorrect data through a CPU
     fallback. On close the zarr buffer prototype is reset so
     subsequent eager calls in the same process get numpy buffers
