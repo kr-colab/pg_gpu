@@ -1220,7 +1220,16 @@ Bug fixes
   ``r2`` matrix of a ``HaplotypeMatrix`` is still built whole. ``zns``
   with ``rogers_huff`` or a ``GenotypeMatrix`` built its dosage r^2
   matrix too, and now also reads it a tile at a time. Results change
-  only in the last bits of the sums.
+  only in the last bits of the sums, except at a split whose cross-block
+  sum is 0 in exact arithmetic (all zeros, or ``sigma_d2`` values that
+  cancel, which small samples' coarse values often do). A float sum
+  cannot tell the sign of such a sum, and a positive rounding error
+  divided into an astronomically large ``omega``. Such a split is now
+  undefined, as it is in exact arithmetic: one whose cross sum is within
+  the rounding bound of its sums, from the same sums of ``|r^2|``.
+  The 2-D prefix sums before this release had the same flaw. In 20,000
+  random windows of 4 to 16 haplotypes, compared with exact rational
+  arithmetic, it gave 26 wrong values before this fix and none after.
 * ``dist_var``, ``dist_skew`` and ``dist_kurt`` built the whole matrix
   of pairwise distances and five temporaries of its size, about 47 bytes
   per pair of rows: 0.75 GB for 4000 haplotypes and about 4.7 GB for
