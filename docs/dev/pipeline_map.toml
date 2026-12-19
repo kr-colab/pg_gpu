@@ -63,6 +63,7 @@ _gpu_genotype_prep = "Builds HaplotypeMatrix and GenotypeMatrix arrays on the GP
 _haplotype_groups = "Haplotype frequencies in windows with missing calls (maximum likelihood); Garud H and haplotype_count use it."
 _haplotype_hash = "Exact haplotype hashing; garud_h_windows is the one Garud H and haplotype_count implementation for the scalar and windowed paths."
 _memutil = "Chunking helpers that bound GPU memory over variants."
+_allele_codes = "as_allele_codes: the int8 codes both matrix classes store, cast from any integer or boolean input after a range check."
 _utils = "Shared helpers; population_rows resolves a population name or row list to a row subset."
 _warnings = "Warning classes and the load-time checks that emit them."
 genotype_kernels = "CUDA kernels for genotype (diploid) LD statistics: DD, Dz, pi2."
@@ -125,7 +126,7 @@ check = "The fused engines drop sites above an allele cap (windowed_analysis._Fu
 params = ["genotypes", "positions", "chrom_start", "chrom_end", "sample_sets", "n_total_sites", "samples", "accessible_mask", "fields", "allow_empty", "phased", "ploidy", "polarized"]
 returns = "HaplotypeMatrix"
 span = "n_total_sites and accessible_mask as given; a mask with no n_total_sites sets n_total_sites to the accessible bases in [chrom_start, chrom_end]."
-notes = "Stores the allele codes as int8 (haplotype_matrix._as_allele_codes): int8 input is kept as is, any other integer or boolean array is cast after a range check, and a float array raises TypeError. The haplotypes setter applies the same rule, so every loader and every subset holds int8."
+notes = "Stores the allele codes as int8 (_allele_codes.as_allele_codes): int8 input is kept as is, any other integer or boolean array is cast after a range check, and a float array raises TypeError. The haplotypes setter applies the same rule, so every loader and every subset holds int8."
 
 [inputs."HaplotypeMatrix.from_vcf"]
 params = ["path", "region", "samples", "include_invariant", "accessible_bed", "fields", "phased", "ancestral", "ancestral_lowercase_known", "polarized"]
@@ -143,12 +144,13 @@ notes = "Reads VCZ and scikit-allel layouts (zarr_io). Without region=, data on 
 params = ["ts", "device", "include_invariant", "accessible_bed", "chrom", "phased", "ploidy"]
 returns = "HaplotypeMatrix"
 span = "include_invariant=True sets n_total_sites to the sequence length. accessible_bed sets the mask."
-notes = "ploidy=None gives 2 when individuals own two sample nodes each, else 1 (no individuals, or one node each). tskit's int32 genotype matrix is stored as int8 by the constructor."
+notes = "ploidy=None gives 2 when individuals own two sample nodes each, else 1 (no individuals, or one node each). haplotype_matrix._ts_allele_codes decodes site by site into int8, so tskit's int32 genotype matrix never exists; codes are range-checked only when a site has 127 or more mutations. The matrix is built on the host and moved with transfer_to_gpu for device='GPU'."
 
 [inputs."GenotypeMatrix.__init__"]
 params = ["genotypes", "positions", "chrom_start", "chrom_end", "sample_sets", "n_total_sites", "samples", "accessible_mask", "fields", "allow_empty"]
 returns = "GenotypeMatrix"
 span = "Same rule as HaplotypeMatrix.__init__, in its own code."
+notes = "Stores the genotypes as int8 by the same rule as HaplotypeMatrix.__init__ (_allele_codes.as_allele_codes), and so does the genotypes setter."
 
 [inputs."GenotypeMatrix.from_vcf"]
 params = ["path", "region", "samples", "include_invariant", "accessible_bed", "fields"]

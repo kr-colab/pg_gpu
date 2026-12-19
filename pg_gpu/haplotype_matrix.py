@@ -10,6 +10,7 @@ from collections import Counter, OrderedDict
 from .accessible import (AccessibleMask, _called_sites_mask, _data_contig, resolve_accessible_mask,
                          slice_fields)
 from .zarr_io import _distinct_contigs, parse_region, stored_phase, stored_polarized
+from ._allele_codes import as_allele_codes
 from ._warnings import _phase_dependent, _warn_unphased
 
 
@@ -250,24 +251,28 @@ def _total_sites_share(matrix, starts, stops):
     return np.maximum(stops - starts, 0) * (matrix.n_total_sites / (hi - lo + 1))
 
 
-def _as_allele_codes(values):
-    """``values`` as the int8 allele codes a HaplotypeMatrix stores.
+def _ts_allele_codes(ts, row_nodes):
+    """The tree sequence's allele codes as an int8 (haplotypes x sites) matrix.
 
-    The kernels and every loader work on int8 codes (0 is the reference or
-    ancestral allele, 1, 2, ... the others, negative values missing). A
-    wider integer array, such as tskit's int32 genotype matrix, would hold
-    the same codes in four or eight times the memory, so it is cast after
-    a check that every code fits. int8 input is returned unchanged.
+    Decoded site by site into an int8 array, so tskit's int32 genotype
+    matrix (four times the memory) never exists. tskit codes run from -1 up
+    to a site's number of mutations, so they fit int8 unless a site has 127
+    or more mutations; only such a tree sequence has its codes checked.
+    ``row_nodes`` (or None for ``ts.samples()`` order) sets the rows;
+    passing it makes tskit decode node by node, which is slower, so it is
+    None unless the rows move.
     """
-    if values.dtype == np.int8:
-        return values
-    if values.dtype.kind not in "biu":
-        raise TypeError(
-            f"haplotypes must be an integer array of allele codes; got {values.dtype}")
-    if values.size and (int(values.min()) < -128 or int(values.max()) > 127):
-        raise ValueError(
-            "haplotypes hold an allele code outside the int8 range [-128, 127]")
-    return values.astype(np.int8)
+    n_rows = ts.num_samples if row_nodes is None else len(row_nodes)
+    codes = np.empty((ts.num_sites, n_rows), dtype=np.int8)
+    sites = ts.tables.mutations.site
+    checked = sites.size > 0 and np.bincount(sites).max() >= 127
+    for i, variant in enumerate(ts.variants(samples=row_nodes, copy=False)):
+        g = variant.genotypes
+        if checked and g.size and (g.min() < -128 or g.max() > 127):
+            raise ValueError(
+                f"site {i} has an allele code outside the int8 range [-128, 127]")
+        codes[i] = g
+    return codes.T
 
 
 class HaplotypeMatrix:
@@ -393,7 +398,7 @@ class HaplotypeMatrix:
             if isinstance(positions, cp.ndarray):
                 positions = positions.get()
 
-        self._haplotypes = _as_allele_codes(genotypes)
+        self._haplotypes = as_allele_codes(genotypes, "haplotypes")
         self._positions = positions
         self._accessible_idx = None
         self._hap_filtered = None
@@ -443,7 +448,7 @@ class HaplotypeMatrix:
 
     @haplotypes.setter
     def haplotypes(self, value):
-        self._haplotypes = _as_allele_codes(value)
+        self._haplotypes = as_allele_codes(value, "haplotypes")
         self._hap_filtered = None
 
     @property
@@ -1408,10 +1413,7 @@ class HaplotypeMatrix:
             ``hm.sample_sets`` after construction.
         """
         row_nodes, paired = _ts_row_order(ts)
-        # Passing samples= makes tskit decode node by node, 1.3-1.8x slower
-        # than the default order, so only pay it when the rows really move.
-        haplotypes = (ts.genotype_matrix() if row_nodes is None
-                      else ts.genotype_matrix(samples=row_nodes)).T
+        haplotypes = _ts_allele_codes(ts, row_nodes)
         if row_nodes is None:
             row_nodes = ts.samples()
         positions = ts.tables.sites.position
@@ -1420,18 +1422,6 @@ class HaplotypeMatrix:
         # span = chrom_end - chrom_start + 1 == sequence_length.
         chrom_start = 0
         chrom_end = int(ts.sequence_length) - 1
-        # tskit returns int32 codes from -1 up to the site's number of
-        # mutations, so with fewer than 127 mutations at every site they fit
-        # int8 without a pass over the matrix. Cast here, on the host, so a
-        # GPU matrix is uploaded as int8 and never as int32.
-        mutation_sites = ts.tables.mutations.site
-        if mutation_sites.size == 0 or np.bincount(mutation_sites).max() < 127:
-            haplotypes = haplotypes.astype(np.int8)
-        else:
-            haplotypes = _as_allele_codes(haplotypes)
-        if device == 'GPU':
-            haplotypes = cp.array(haplotypes)
-            positions = cp.array(positions)
 
         n_total_sites = int(ts.sequence_length) if include_invariant else None
         if ploidy is None:
@@ -1473,6 +1463,8 @@ class HaplotypeMatrix:
         if sample_sets:
             hm.sample_sets = sample_sets
 
+        if device == 'GPU':
+            hm.transfer_to_gpu()
         return hm
 
     def get_matrix(self) -> cp.ndarray:

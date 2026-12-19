@@ -1045,3 +1045,30 @@ class TestAlleleCodeDtype:
     def test_float_array_raises(self):
         with pytest.raises(TypeError, match="integer array"):
             HaplotypeMatrix(self.CODES.astype(np.float64), self.POS, 1, 40)
+
+
+class TestFromTsManyMutations:
+    """from_ts checks a site's codes only when it has 127 or more mutations."""
+
+    @staticmethod
+    def _site_with_mutations(states):
+        # One site carrying one mutation per sample node, with the given
+        # derived states; tskit codes the alleles in order of appearance.
+        ts = msprime.sim_ancestry(samples=70, sequence_length=100, random_seed=1)
+        tables = ts.dump_tables()
+        site = tables.sites.add_row(position=10, ancestral_state="A")
+        for node, state in zip(ts.samples(), states):
+            tables.mutations.add_row(site=site, node=node, derived_state=state)
+        tables.compute_mutation_times()
+        return tables.tree_sequence()
+
+    def test_codes_beyond_int8_raise(self):
+        ts = self._site_with_mutations([f"S{i}" for i in range(130)])
+        with pytest.raises(ValueError, match="int8 range"):
+            HaplotypeMatrix.from_ts(ts)
+
+    def test_many_mutations_with_few_alleles_load(self):
+        ts = self._site_with_mutations(["T"] * 130)
+        hm = HaplotypeMatrix.from_ts(ts)
+        assert hm.haplotypes.dtype == np.int8
+        np.testing.assert_array_equal(hm.haplotypes, ts.genotype_matrix().T)

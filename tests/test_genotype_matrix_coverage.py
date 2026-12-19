@@ -477,3 +477,38 @@ class TestToZarr:
         gm = _gm([[0, 1, 2], [2, 1, 0]])
         with pytest.raises(ValueError, match="Unknown format"):
             gm.to_zarr(str(tmp_path / "out.zarr"), format="bogus")
+
+
+class TestGenotypeCodeDtype:
+    """A GenotypeMatrix stores its genotypes as int8 whatever it is given."""
+
+    POS = np.array([10, 20, 30], dtype=np.int64)
+    GENO = np.array([[0, 1, -1], [2, 0, 1], [1, 2, 0]])
+
+    @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.int64])
+    @pytest.mark.parametrize("xp", [np, cp])
+    def test_wider_integers_are_cast_with_values_kept(self, dtype, xp):
+        gm = GenotypeMatrix(xp.asarray(self.GENO.astype(dtype)), xp.asarray(self.POS))
+        assert gm.genotypes.dtype == np.int8
+        np.testing.assert_array_equal(cp.asnumpy(gm.genotypes), self.GENO)
+
+    @pytest.mark.parametrize("xp", [np, cp])
+    def test_int8_input_is_kept_without_a_copy(self, xp):
+        geno = xp.asarray(self.GENO.astype(np.int8))
+        assert GenotypeMatrix(geno, xp.asarray(self.POS)).genotypes is geno
+
+    def test_setter_casts(self):
+        gm = GenotypeMatrix(self.GENO.astype(np.int8), self.POS)
+        gm.genotypes = self.GENO.astype(np.int64)
+        assert gm.genotypes.dtype == np.int8
+        np.testing.assert_array_equal(gm.genotypes, self.GENO)
+
+    def test_value_outside_int8_raises(self):
+        geno = self.GENO.astype(np.int16)
+        geno[0, 0] = 300
+        with pytest.raises(ValueError, match="int8 range"):
+            GenotypeMatrix(geno, self.POS)
+
+    def test_float_array_raises(self):
+        with pytest.raises(TypeError, match="integer array"):
+            GenotypeMatrix(self.GENO.astype(np.float64), self.POS)
