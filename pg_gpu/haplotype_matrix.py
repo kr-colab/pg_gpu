@@ -250,6 +250,26 @@ def _total_sites_share(matrix, starts, stops):
     return np.maximum(stops - starts, 0) * (matrix.n_total_sites / (hi - lo + 1))
 
 
+def _as_allele_codes(values):
+    """``values`` as the int8 allele codes a HaplotypeMatrix stores.
+
+    The kernels and every loader work on int8 codes (0 is the reference or
+    ancestral allele, 1, 2, ... the others, negative values missing). A
+    wider integer array, such as tskit's int32 genotype matrix, would hold
+    the same codes in four or eight times the memory, so it is cast after
+    a check that every code fits. int8 input is returned unchanged.
+    """
+    if values.dtype == np.int8:
+        return values
+    if values.dtype.kind not in "biu":
+        raise TypeError(
+            f"haplotypes must be an integer array of allele codes; got {values.dtype}")
+    if values.size and (int(values.min()) < -128 or int(values.max()) > 127):
+        raise ValueError(
+            "haplotypes hold an allele code outside the int8 range [-128, 127]")
+    return values.astype(np.int8)
+
+
 class HaplotypeMatrix:
     """Haplotype matrix for population genetics analysis.
 
@@ -313,7 +333,10 @@ class HaplotypeMatrix:
     Parameters
     ----------
     genotypes : ndarray, shape (n_haplotypes, n_variants)
-        Haplotype data (0/1 with -1 for missing).
+        Allele codes: 0 for the reference (or ancestral) allele, 1, 2, ...
+        for the others, -1 for a missing call. Stored as int8; any other
+        integer or boolean array is cast after a check that every code is
+        in [-128, 127], and a float array raises ``TypeError``.
     positions : ndarray, shape (n_variants,)
         Variant positions.
     chrom_start, chrom_end : int, optional
@@ -370,7 +393,7 @@ class HaplotypeMatrix:
             if isinstance(positions, cp.ndarray):
                 positions = positions.get()
 
-        self._haplotypes = genotypes
+        self._haplotypes = _as_allele_codes(genotypes)
         self._positions = positions
         self._accessible_idx = None
         self._hap_filtered = None
@@ -420,7 +443,7 @@ class HaplotypeMatrix:
 
     @haplotypes.setter
     def haplotypes(self, value):
-        self._haplotypes = value
+        self._haplotypes = _as_allele_codes(value)
         self._hap_filtered = None
 
     @property
@@ -1397,8 +1420,16 @@ class HaplotypeMatrix:
         # span = chrom_end - chrom_start + 1 == sequence_length.
         chrom_start = 0
         chrom_end = int(ts.sequence_length) - 1
+        # tskit returns int32 codes from -1 up to the site's number of
+        # mutations, so with fewer than 127 mutations at every site they fit
+        # int8 without a pass over the matrix. Cast here, on the host, so a
+        # GPU matrix is uploaded as int8 and never as int32.
+        mutation_sites = ts.tables.mutations.site
+        if mutation_sites.size == 0 or np.bincount(mutation_sites).max() < 127:
+            haplotypes = haplotypes.astype(np.int8)
+        else:
+            haplotypes = _as_allele_codes(haplotypes)
         if device == 'GPU':
-            # Convert to CuPy arrays
             haplotypes = cp.array(haplotypes)
             positions = cp.array(positions)
 
@@ -2019,7 +2050,7 @@ class HaplotypeMatrix:
         # host matrix gets a host result.
         keep = cp.asarray(known)
         haps = cp.ascontiguousarray(
-            cp.asarray(self._haplotypes)[:, keep].astype(cp.int8, copy=False))
+            cp.asarray(self._haplotypes)[:, keep])
         swap_ancestral(haps, codes[known])
         positions = cp.asarray(self._positions)[keep]
         if self._device == 'CPU':

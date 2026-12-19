@@ -125,6 +125,7 @@ check = "The fused engines drop sites above an allele cap (windowed_analysis._Fu
 params = ["genotypes", "positions", "chrom_start", "chrom_end", "sample_sets", "n_total_sites", "samples", "accessible_mask", "fields", "allow_empty", "phased", "ploidy", "polarized"]
 returns = "HaplotypeMatrix"
 span = "n_total_sites and accessible_mask as given; a mask with no n_total_sites sets n_total_sites to the accessible bases in [chrom_start, chrom_end]."
+notes = "Stores the allele codes as int8 (haplotype_matrix._as_allele_codes): int8 input is kept as is, any other integer or boolean array is cast after a range check, and a float array raises TypeError. The haplotypes setter applies the same rule, so every loader and every subset holds int8."
 
 [inputs."HaplotypeMatrix.from_vcf"]
 params = ["path", "region", "samples", "include_invariant", "accessible_bed", "fields", "phased", "ancestral", "ancestral_lowercase_known", "polarized"]
@@ -142,7 +143,7 @@ notes = "Reads VCZ and scikit-allel layouts (zarr_io). Without region=, data on 
 params = ["ts", "device", "include_invariant", "accessible_bed", "chrom", "phased", "ploidy"]
 returns = "HaplotypeMatrix"
 span = "include_invariant=True sets n_total_sites to the sequence length. accessible_bed sets the mask."
-notes = "ploidy=None gives 2 when individuals own two sample nodes each, else 1 (no individuals, or one node each)."
+notes = "ploidy=None gives 2 when individuals own two sample nodes each, else 1 (no individuals, or one node each). tskit's int32 genotype matrix is stored as int8 by the constructor."
 
 [inputs."GenotypeMatrix.__init__"]
 params = ["genotypes", "positions", "chrom_start", "chrom_end", "sample_sets", "n_total_sites", "samples", "accessible_mask", "fields", "allow_empty"]

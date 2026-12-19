@@ -1,6 +1,26 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+Bug fixes
+~~~~~~~~~
+
+* ``HaplotypeMatrix`` stores its allele codes as int8 whatever array it
+  is given. ``from_ts`` used to keep tskit's int32 genotype matrix, four
+  times the memory of the matrix every other loader makes: at 100,000
+  haplotypes and 107,000 sites that is 43 GB on the GPU in place of
+  10.7 GB, which slowed every statistic and could run out of GPU memory.
+  The constructor and the ``haplotypes`` setter now cast any integer or
+  boolean array to int8 after checking that every code fits, return int8
+  input unchanged, and raise ``TypeError`` on a float array, which a
+  cast would truncate. ``from_ts`` casts on the host, so
+  ``device='GPU'`` uploads the int8 matrix and never the int32 one, and
+  it bounds the codes by the mutations at each site instead of reading
+  the matrix. With every matrix int8, ``xpehh`` and ``ehh_decay`` no
+  longer copy the whole matrix to convert it.
+
 v0.2.0
 ------
 
