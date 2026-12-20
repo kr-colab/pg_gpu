@@ -13,6 +13,7 @@ from typing import Optional
 
 from .accessible import (AccessibleMask, _called_sites_mask, _data_contig, resolve_accessible_mask,
                          slice_fields)
+from ._allele_codes import as_allele_codes
 from .zarr_io import _distinct_contigs, parse_region
 
 
@@ -57,7 +58,10 @@ class GenotypeMatrix:
     Parameters
     ----------
     genotypes : ndarray, int8, shape (n_individuals, n_variants)
-        Alt allele count per individual per variant.
+        Alt allele count per individual per variant, with -1 for a missing
+        genotype. Stored as int8; any other integer or boolean array is
+        cast after a check that every value is in [-128, 127], and a float
+        array raises ``TypeError``.
     positions : ndarray, shape (n_variants,)
         Variant positions.
     chrom_start, chrom_end : int, optional
@@ -88,7 +92,7 @@ class GenotypeMatrix:
             if isinstance(positions, cp.ndarray):
                 positions = positions.get()
 
-        self._genotypes = genotypes
+        self._genotypes = as_allele_codes(genotypes, "genotypes")
         self._positions = positions
         self._accessible_idx = None
         self._geno_filtered = None
@@ -124,7 +128,7 @@ class GenotypeMatrix:
 
     @genotypes.setter
     def genotypes(self, value):
-        self._genotypes = value
+        self._genotypes = as_allele_codes(value, "genotypes")
         self._geno_filtered = None
 
     @property

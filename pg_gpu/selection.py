@@ -1495,7 +1495,7 @@ def _ihh_scan_gpu(h, gaps, min_ehh=0.05, include_edges=False,
     chunk_size = max(1, target_bytes // bytes_per_variant)
     chunk_size = min(chunk_size, n_variants)
 
-    h_contig = cp.ascontiguousarray(h.astype(cp.int8))
+    h_contig = cp.ascontiguousarray(h if h.dtype == cp.int8 else h.astype(cp.int8, copy=False))
     gaps_contig = cp.ascontiguousarray(gaps)
 
     block_ssl = 256
@@ -1576,7 +1576,7 @@ def _pairwise_shared_prefix_lengths_gpu(hap):
     pair_j, pair_k = _get_pair_indices(n_hap)
     spl = cp.empty(n_pairs, dtype=cp.int32)
 
-    hap_contig = cp.ascontiguousarray(hap.astype(cp.int8))
+    hap_contig = cp.ascontiguousarray(hap if hap.dtype == cp.int8 else hap.astype(cp.int8, copy=False))
 
     block = 256
     grid = (n_pairs + block - 1) // block

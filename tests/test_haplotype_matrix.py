@@ -994,3 +994,81 @@ class TestFromTsRowOrder:
         np.testing.assert_array_equal(
             HaplotypeMatrix.from_ts(tables.tree_sequence()).haplotypes,
             ts.genotype_matrix().T)
+
+
+class TestAlleleCodeDtype:
+    """A HaplotypeMatrix stores its allele codes as int8 whatever it is given."""
+
+    POS = np.array([10, 20, 30], dtype=np.int64)
+    CODES = np.array([[0, 1, -1], [2, 0, 1], [1, 1, 0], [0, 2, 1]])
+
+    @pytest.mark.parametrize("device", ["CPU", "GPU"])
+    def test_from_ts_stores_int8(self, sample_ts, device):
+        # tskit's genotype matrix is int32; stored as is it took four times
+        # the memory of every other loader's matrix.
+        hm = HaplotypeMatrix.from_ts(sample_ts, device=device)
+        assert hm.haplotypes.dtype == np.int8
+        got = cp.asnumpy(hm.haplotypes)
+        np.testing.assert_array_equal(got, sample_ts.genotype_matrix().T)
+
+    @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.int64, np.uint8])
+    @pytest.mark.parametrize("xp", [np, cp])
+    def test_wider_integers_are_cast_with_values_kept(self, dtype, xp):
+        codes = self.CODES if np.issubdtype(dtype, np.signedinteger) else np.abs(self.CODES)
+        hm = HaplotypeMatrix(xp.asarray(codes.astype(dtype)), xp.asarray(self.POS), 1, 40)
+        assert hm.haplotypes.dtype == np.int8
+        np.testing.assert_array_equal(cp.asnumpy(hm.haplotypes), codes)
+
+    def test_boolean_array_is_cast(self):
+        hm = HaplotypeMatrix(np.array([[True, False], [False, True]]), self.POS[:2], 1, 40)
+        assert hm.haplotypes.dtype == np.int8
+        np.testing.assert_array_equal(hm.haplotypes, [[1, 0], [0, 1]])
+
+    @pytest.mark.parametrize("xp", [np, cp])
+    def test_int8_input_is_kept_without_a_copy(self, xp):
+        codes = xp.asarray(self.CODES.astype(np.int8))
+        hm = HaplotypeMatrix(codes, xp.asarray(self.POS), 1, 40)
+        assert hm.haplotypes is codes
+
+    def test_setter_casts(self):
+        hm = HaplotypeMatrix(self.CODES.astype(np.int8), self.POS, 1, 40)
+        hm.haplotypes = self.CODES.astype(np.int64)
+        assert hm.haplotypes.dtype == np.int8
+        np.testing.assert_array_equal(hm.haplotypes, self.CODES)
+
+    def test_code_outside_int8_raises(self):
+        codes = self.CODES.astype(np.int16)
+        codes[0, 0] = 200
+        with pytest.raises(ValueError, match="int8 range"):
+            HaplotypeMatrix(codes, self.POS, 1, 40)
+
+    def test_float_array_raises(self):
+        with pytest.raises(TypeError, match="integer array"):
+            HaplotypeMatrix(self.CODES.astype(np.float64), self.POS, 1, 40)
+
+
+class TestFromTsManyMutations:
+    """from_ts checks a site's codes only when it has 127 or more mutations."""
+
+    @staticmethod
+    def _site_with_mutations(states):
+        # One site carrying one mutation per sample node, with the given
+        # derived states; tskit codes the alleles in order of appearance.
+        ts = msprime.sim_ancestry(samples=70, sequence_length=100, random_seed=1)
+        tables = ts.dump_tables()
+        site = tables.sites.add_row(position=10, ancestral_state="A")
+        for node, state in zip(ts.samples(), states):
+            tables.mutations.add_row(site=site, node=node, derived_state=state)
+        tables.compute_mutation_times()
+        return tables.tree_sequence()
+
+    def test_codes_beyond_int8_raise(self):
+        ts = self._site_with_mutations([f"S{i}" for i in range(130)])
+        with pytest.raises(ValueError, match="int8 range"):
+            HaplotypeMatrix.from_ts(ts)
+
+    def test_many_mutations_with_few_alleles_load(self):
+        ts = self._site_with_mutations(["T"] * 130)
+        hm = HaplotypeMatrix.from_ts(ts)
+        assert hm.haplotypes.dtype == np.int8
+        np.testing.assert_array_equal(hm.haplotypes, ts.genotype_matrix().T)

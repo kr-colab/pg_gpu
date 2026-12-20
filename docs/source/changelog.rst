@@ -1,6 +1,32 @@
 Changelog
 =========
 
+Unreleased
+----------
+
+Bug fixes
+~~~~~~~~~
+
+* ``HaplotypeMatrix`` and ``GenotypeMatrix`` store their codes as int8,
+  the type every loader and kernel uses, whatever array they are given
+  (#486). ``from_ts`` used to keep tskit's int32 genotype matrix, four
+  times the memory: at 100,000 haplotypes and 107,000 sites, 43 GB on
+  the GPU in place of 10.7 GB, which slowed every statistic and could run
+  out of GPU memory. It now decodes the tree sequence straight into int8,
+  which is also faster, and ``device='GPU'`` uploads only the int8
+  matrix. An integer or boolean array passed to either constructor or
+  array setter is cast to int8 after a check that every code fits; a
+  float array raises ``TypeError``. ``xpehh`` and ``ehh_decay`` no longer
+  copy the whole matrix to convert it.
+
+Documentation
+~~~~~~~~~~~~~
+
+* The Read the Docs build installs CuPy as a prebuilt CUDA 12 wheel with
+  the CUDA libraries it loads (``cupy-cuda12x[ctk]``). CuPy 14.3.0 no
+  longer compiled on the build host, so the hosted documentation had
+  stopped updating after v0.1.0 (#483, #484).
+
 v0.2.0
 ------
 
