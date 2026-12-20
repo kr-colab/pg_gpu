@@ -1,8 +1,12 @@
 Changelog
 =========
 
-Unreleased
-----------
+v0.2.1
+------
+
+This release stores every genotype matrix as 8-bit integers, which cuts the
+memory and time of statistics on data loaded from a tree sequence. No result
+changes.
 
 Bug fixes
 ~~~~~~~~~
